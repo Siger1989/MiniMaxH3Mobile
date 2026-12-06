@@ -74,6 +74,9 @@ public class MainActivity extends Activity {
     private LinearLayout cardQuickGuide;
     private Button btnHeroLaunchColab;
     private Button btnHeroPasteLink;
+    private LinearLayout cardModelLoading;
+    private TextView tvLoadStage, tvLoadPct;
+    private ProgressBar pbModelLoad;
 
     private EditText etPrompt;
     private TextView btnSamplePrompt;
@@ -89,6 +92,7 @@ public class MainActivity extends Activity {
     private Button pillAspect169, pillAspect916, pillAspect11;
     private Button pillDurShort, pillDurMedium, pillDurLong;
     private Button pillQualFast, pillQualHd;
+    private Button pillStep6, pillStep8;
     private Button btnGenerate;
 
     private LinearLayout cardProgress;
@@ -107,6 +111,8 @@ public class MainActivity extends Activity {
     private String selectedAspect = "16:9";
     private String selectedDuration = "medium";
     private String selectedQuality = "fast";
+    private int selectedSteps = 6;
+    private long healthPollIntervalMs = 10000L;
 
     private String firstFrameB64 = null;
     private String lastFrameB64 = null;
@@ -127,7 +133,7 @@ public class MainActivity extends Activity {
         public void run() {
             if (isDestroyedFlag) return;
             checkHealthOnce(false);
-            mainHandler.postDelayed(this, 8000);
+            mainHandler.postDelayed(this, healthPollIntervalMs);
         }
     };
 
@@ -206,6 +212,10 @@ public class MainActivity extends Activity {
         cardQuickGuide = findViewById(R.id.cardQuickGuide);
         btnHeroLaunchColab = findViewById(R.id.btnHeroLaunchColab);
         btnHeroPasteLink = findViewById(R.id.btnHeroPasteLink);
+        cardModelLoading = findViewById(R.id.cardModelLoading);
+        tvLoadStage = findViewById(R.id.tvLoadStage);
+        tvLoadPct = findViewById(R.id.tvLoadPct);
+        pbModelLoad = findViewById(R.id.pbModelLoad);
 
         etPrompt = findViewById(R.id.etPrompt);
         btnSamplePrompt = findViewById(R.id.btnSamplePrompt);
@@ -226,6 +236,8 @@ public class MainActivity extends Activity {
         pillDurLong = findViewById(R.id.pillDurLong);
         pillQualFast = findViewById(R.id.pillQualFast);
         pillQualHd = findViewById(R.id.pillQualHd);
+        pillStep6 = findViewById(R.id.pillStep6);
+        pillStep8 = findViewById(R.id.pillStep8);
         btnGenerate = findViewById(R.id.btnGenerate);
 
         cardProgress = findViewById(R.id.cardProgress);
@@ -260,6 +272,10 @@ public class MainActivity extends Activity {
     }
 
     private void setupListeners() {
+        tvStatus.setOnClickListener(v -> {
+            toast("正在刷新连接状态...");
+            checkHealthOnce(true);
+        });
         btnOpenColab.setOnClickListener(v -> openColabInBrowser());
         btnHeroLaunchColab.setOnClickListener(v -> openColabInBrowser());
         btnHeroPasteLink.setOnClickListener(v -> pasteOrOpenConnectDialog());
@@ -312,6 +328,9 @@ public class MainActivity extends Activity {
 
         pillQualFast.setOnClickListener(v -> { selectedQuality = "fast"; updateOptionPillsUI(); });
         pillQualHd.setOnClickListener(v -> { selectedQuality = "hd"; updateOptionPillsUI(); });
+
+        pillStep6.setOnClickListener(v -> { selectedSteps = 6; updateOptionPillsUI(); });
+        pillStep8.setOnClickListener(v -> { selectedSteps = 8; updateOptionPillsUI(); });
 
         btnGenerate.setOnClickListener(v -> submitGenerationTask());
 
@@ -387,6 +406,9 @@ public class MainActivity extends Activity {
 
         stylePill(pillQualFast, "fast".equals(selectedQuality));
         stylePill(pillQualHd, "hd".equals(selectedQuality));
+
+        stylePill(pillStep6, selectedSteps == 6);
+        stylePill(pillStep8, selectedSteps == 8);
     }
 
     private void stylePill(Button btn, boolean selected) {
@@ -539,32 +561,48 @@ public class MainActivity extends Activity {
         final String url = getServerUrl();
         final String pin = getAccessPin();
         if (url.isEmpty()) {
-            tvStatus.setText("🔴 未配置地址 · 请先点「开Colab」启动服务");
+            tvStatus.setText("🔴 未配置地址 · 请点下方一键启动");
             tvStatus.setTextColor(0xFFF87171);
             cardQuickGuide.setVisibility(View.VISIBLE);
+            cardModelLoading.setVisibility(View.GONE);
+            healthPollIntervalMs = 10000L;
             return;
         }
         executor.execute(() -> {
+            long t0 = System.currentTimeMillis();
             try {
-                JSONObject res = ApiClient.getJson(url, "/health", pin, 5000);
+                JSONObject res = ApiClient.getJson(url, "/health", pin, 15000);
+                long pingMs = System.currentTimeMillis() - t0;
                 boolean authOk = res.optBoolean("auth_ok", false);
                 String modelStatus = res.optString("model_status", "loading");
+                int loadProgress = res.optInt("load_progress", 0);
                 String modelMsg = res.optString("model_message", "");
                 String gpu = res.optString("gpu_name", "");
                 mainHandler.post(() -> {
                     cardQuickGuide.setVisibility(View.GONE);
                     if (!authOk) {
-                        tvStatus.setText("🟡 已连上但密码不对 · 请在设置核对 PIN");
+                        cardModelLoading.setVisibility(View.GONE);
+                        healthPollIntervalMs = 10000L;
+                        tvStatus.setText("🟡 已连上但密码不对 · 点右上角设置核对 PIN");
                         tvStatus.setTextColor(0xFFFBBF24);
                     } else if ("ready".equals(modelStatus)) {
-                        tvStatus.setText("🟢 在线就绪 · " + gpu);
+                        cardModelLoading.setVisibility(View.GONE);
+                        healthPollIntervalMs = 10000L;
+                        tvStatus.setText("🟢 在线就绪 · " + gpu + " · " + pingMs + "ms");
                         tvStatus.setTextColor(0xFF4ADE80);
                         fetchRemoteTasks();
                     } else if ("error".equals(modelStatus)) {
+                        cardModelLoading.setVisibility(View.GONE);
+                        healthPollIntervalMs = 10000L;
                         tvStatus.setText("🔴 模型报错 · " + modelMsg);
                         tvStatus.setTextColor(0xFFF87171);
                     } else {
-                        tvStatus.setText("🟡 模型加载中 · " + modelMsg);
+                        healthPollIntervalMs = 3000L;
+                        cardModelLoading.setVisibility(View.VISIBLE);
+                        pbModelLoad.setProgress(loadProgress);
+                        tvLoadPct.setText(loadProgress + "%");
+                        tvLoadStage.setText("⏳ " + (modelMsg.isEmpty() ? "正在准备模型..." : modelMsg));
+                        tvStatus.setText("🟡 已连上 Colab · 加载模型 " + loadProgress + "% (" + pingMs + "ms)");
                         tvStatus.setTextColor(0xFFFBBF24);
                     }
                     if (showToast) {
@@ -572,16 +610,37 @@ public class MainActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
+                String reason = classifyConnError(e);
                 mainHandler.post(() -> {
-                    tvStatus.setText("🔴 未连接 Colab (服务未启动或地址已过期)");
+                    cardModelLoading.setVisibility(View.GONE);
+                    healthPollIntervalMs = 8000L;
+                    tvStatus.setText(reason);
                     tvStatus.setTextColor(0xFFF87171);
                     cardQuickGuide.setVisibility(View.VISIBLE);
                     if (showToast) {
-                        toast("连接失败: " + e.getMessage());
+                        toast(reason);
                     }
                 });
             }
         });
+    }
+
+    private String classifyConnError(Exception e) {
+        if (e instanceof ApiClient.HttpStatusException) {
+            int code = ((ApiClient.HttpStatusException) e).code;
+            if (code == 404 || code == 502 || code == 530) {
+                return "🔴 Colab 通道已休眠/过期 · 请点下方重新启动 (HTTP " + code + ")";
+            }
+            return "🔴 服务端响应异常 (HTTP " + code + ") · 点此重试";
+        }
+        String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.US);
+        if (msg.contains("timed out") || msg.contains("timeout")) {
+            return "🔴 连接超时 · 请检查手机网络或代理，点此重试";
+        }
+        if (msg.contains("unable to resolve host") || msg.contains("unknownhost")) {
+            return "🔴 域名无法解析 · 若刚启动请等 5 秒或点此重试";
+        }
+        return "🔴 未连上 Colab · 点此重试或重新启动服务";
     }
 
     private void pickImage(int reqCode) {
@@ -661,10 +720,11 @@ public class MainActivity extends Activity {
                 payload.put("aspect", selectedAspect);
                 payload.put("quality", selectedQuality);
                 payload.put("duration", selectedDuration);
+                payload.put("steps", selectedSteps);
                 if (firstFrameB64 != null) payload.put("first_frame_b64", firstFrameB64);
                 if (lastFrameB64 != null) payload.put("last_frame_b64", lastFrameB64);
 
-                JSONObject res = ApiClient.postJson(url, "/api/generate", pin, payload, 15000);
+                JSONObject res = ApiClient.postJson(url, "/api/generate", pin, payload, 25000);
                 String tid = res.getString("task_id");
                 mainHandler.post(() -> {
                     btnGenerate.setEnabled(true);
@@ -696,7 +756,7 @@ public class MainActivity extends Activity {
 
         executor.execute(() -> {
             try {
-                JSONObject task = ApiClient.getJson(url, "/api/tasks/" + tid, pin, 8000);
+                JSONObject task = ApiClient.getJson(url, "/api/tasks/" + tid, pin, 15000);
                 String status = task.optString("status", "queued");
                 int pct = task.optInt("progress", 0);
                 String stage = task.optString("stage", "处理中...");
@@ -873,7 +933,7 @@ public class MainActivity extends Activity {
 
         executor.execute(() -> {
             try {
-                JSONObject res = ApiClient.getJson(url, "/api/tasks", pin, 6000);
+                JSONObject res = ApiClient.getJson(url, "/api/tasks", pin, 15000);
                 JSONArray arr = res.optJSONArray("tasks");
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {

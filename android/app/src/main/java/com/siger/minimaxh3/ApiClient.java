@@ -19,16 +19,36 @@ public final class ApiClient {
     }
 
     public static JSONObject getJson(String baseUrl, String path, String token, int timeoutMs) throws Exception {
-        HttpURLConnection conn = open(baseUrl, path, "GET", token, timeoutMs);
-        try {
-            int code = conn.getResponseCode();
-            String body = readStream(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
-            if (code >= 400) {
-                throw new Exception("HTTP " + code + ": " + extractDetail(body));
+        Exception lastErr = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = open(baseUrl, path, "GET", token, timeoutMs);
+                int code = conn.getResponseCode();
+                String body = readStream(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
+                if (code >= 400) {
+                    throw new HttpStatusException(code, extractDetail(body));
+                }
+                return new JSONObject(body);
+            } catch (HttpStatusException he) {
+                throw he;
+            } catch (Exception e) {
+                lastErr = e;
+                if (attempt == 0) {
+                    try { Thread.sleep(800); } catch (InterruptedException ignored) {}
+                }
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-            return new JSONObject(body);
-        } finally {
-            conn.disconnect();
+        }
+        throw lastErr != null ? lastErr : new Exception("连接失败");
+    }
+
+    public static final class HttpStatusException extends Exception {
+        public final int code;
+        public HttpStatusException(int code, String msg) {
+            super("HTTP " + code + ": " + msg);
+            this.code = code;
         }
     }
 
@@ -67,7 +87,7 @@ public final class ApiClient {
     }
 
     public static void downloadFile(String baseUrl, String path, String token, File destFile) throws Exception {
-        HttpURLConnection conn = open(baseUrl, path, "GET", token, 60000);
+        HttpURLConnection conn = open(baseUrl, path, "GET", token, 120000);
         File tmp = new File(destFile.getParentFile(), destFile.getName() + ".tmp");
         try {
             int code = conn.getResponseCode();

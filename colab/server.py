@@ -3,6 +3,8 @@ import io
 import json
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -16,13 +18,15 @@ os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.2.0"
 ACCESS_PIN = os.environ.get("H3_ACCESS_PIN", "h3-8888").strip() or "h3-8888"
 MODEL_MODE = os.environ.get("H3_MODEL_MODE", "turbo_8step").strip() or "turbo_8step"
 OUTPUT_DIR = Path(os.environ.get("H3_OUTPUT_DIR", "/content/h3_outputs"))
+MODELS_ROOT = Path(os.environ.get("H3_MODELS_ROOT", "/content/h3_app/models"))
+DIFFSYNTH_DIR = Path(os.environ.get("H3_DIFFSYNTH_DIR", "/content/DiffSynth-Studio"))
 PUBLIC_URL_FILE = Path(os.environ.get("H3_PUBLIC_URL_FILE", "/tmp/h3_public_url.txt"))
 MOCK_MODE = os.environ.get("H3_MOCK_MODE", "0") == "1"
 ANDROID_PACKAGE = "com.siger.minimaxh3"
@@ -61,6 +65,9 @@ TURBO_LORA_MAP = {
     "standard_50step": (None, None, 50, 12.0),
 }
 
+# Total expected download size in bytes (~32.0 GB NF4 + processor + optional LoRA)
+EXPECTED_DOWNLOAD_BYTES = int(32.5 * (1024 ** 3))
+
 
 def align_frame_count(frame_count: int) -> int:
     """MiniMax-H3 temporal alignment: snaps up to nearest 17n + 5."""
@@ -93,8 +100,10 @@ class State:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.model_status = "loading"  # loading | ready | error
+        self.load_progress = 2
+        self.load_stage = "正在初始化服务..."
         self.model_message = "正在初始化推理引擎..."
-        self.gpu_name = "Unknown GPU"
+        self.gpu_name = "检测中..."
         self.vram_total_gb = 0.0
         self.vram_used_gb = 0.0
         self.pipe = None
@@ -102,6 +111,12 @@ class State:
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.task_queue: "queue.Queue[str]" = queue.Queue()
         self._load_tasks_from_disk()
+
+    def set_load(self, progress: int, stage: str, message: Optional[str] = None) -> None:
+        with self.lock:
+            self.load_progress = max(0, min(100, int(progress)))
+            self.load_stage = stage
+            self.model_message = message if message is not None else stage
 
     def _load_tasks_from_disk(self) -> None:
         if not TASKS_META_FILE.exists():
@@ -113,7 +128,6 @@ class State:
                     tid = item.get("task_id")
                     if not tid:
                         continue
-                    # Mark previously interrupted jobs cleanly
                     if item.get("status") in ("queued", "running"):
                         item["status"] = "failed"
                         item["stage"] = "服务重启，任务已中断"
@@ -157,6 +171,21 @@ def _refresh_gpu_stats() -> None:
             STATE.gpu_name = props.name
             STATE.vram_total_gb = round(total_b / (1024 ** 3), 1)
             STATE.vram_used_gb = round((total_b - free_b) / (1024 ** 3), 1)
+            return
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+            STATE.gpu_name = parts[0]
+            if len(parts) > 1 and "MiB" in parts[1]:
+                STATE.vram_total_gb = round(float(parts[1].replace("MiB", "").strip()) / 1024.0, 1)
     except Exception:
         pass
 
@@ -172,8 +201,6 @@ def _decode_b64_image(b64_str: str, width: int, height: int):
 
 
 def _create_mock_mp4(path: Path, width: int, height: int, num_frames: int) -> None:
-    """Writes a tiny valid MP4 for offline smoke-testing without a GPU."""
-    # Try imageio if available, otherwise write minimal ftyp/moov placeholder bytes
     try:
         import numpy as np
         import imageio.v2 as imageio
@@ -190,35 +217,191 @@ def _create_mock_mp4(path: Path, width: int, height: int, num_frames: int) -> No
         return
     except Exception:
         pass
-    # Minimal valid ISO BMFF header bytes for transport verification
     path.write_bytes(
         b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
         b"\x00\x00\x00\x08free\x00\x00\x00\x10mdatMOCK_H3_MP4"
     )
 
 
+def _dir_size_bytes(root: Path) -> int:
+    total = 0
+    if not root.exists():
+        return 0
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _ensure_ml_environment() -> None:
+    """Installs DiffSynth-Studio (--no-deps to preserve Colab's PyTorch) and minimal deps."""
+    STATE.set_load(6, "安装推理依赖", "正在检查并安装推理依赖（约 30 秒）...")
+    need_diffsynth = False
+    try:
+        import diffsynth  # noqa: F401
+    except Exception:
+        need_diffsynth = True
+
+    if need_diffsynth:
+        if not DIFFSYNTH_DIR.exists():
+            STATE.set_load(8, "拉取 DiffSynth-Studio", "正在克隆 DiffSynth-Studio 引擎...")
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "https://github.com/modelscope/DiffSynth-Studio.git",
+                    str(DIFFSYNTH_DIR),
+                ],
+                check=True,
+            )
+        STATE.set_load(12, "安装核心包", "正在安装轻量依赖（保留 Colab 原生 PyTorch）...")
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--no-warn-conflicts", "--no-deps", "-e", str(DIFFSYNTH_DIR)],
+            check=True,
+        )
+
+    STATE.set_load(16, "安装量化与加速库", "正在安装 bitsandbytes / hf_transfer / 音视频库...")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "--no-warn-conflicts",
+            "bitsandbytes",
+            "hf_transfer",
+            "huggingface_hub",
+            "entropack",
+            "modelscope",
+            "ftfy",
+            "av",
+            "librosa",
+            "einops",
+            "peft",
+            "accelerate",
+            "safetensors",
+            "imageio[ffmpeg]",
+            "psutil",
+        ],
+        check=True,
+    )
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    if str(DIFFSYNTH_DIR) not in sys.path:
+        sys.path.insert(0, str(DIFFSYNTH_DIR))
+    STATE.set_load(22, "依赖就绪", "推理环境准备完成，即将下载模型...")
+
+
+def _predownload_models_with_progress() -> None:
+    """Pre-downloads NF4 weights directly into MODELS_ROOT/<repo_id> with live GB/%/MBps telemetry."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    MODELS_ROOT.mkdir(parents=True, exist_ok=True)
+    stop_event = threading.Event()
+    hf_cache_dir = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+
+    def _watch_download() -> None:
+        prev_bytes = _dir_size_bytes(MODELS_ROOT) + _dir_size_bytes(hf_cache_dir)
+        prev_t = time.time()
+        while not stop_event.is_set():
+            time.sleep(1.5)
+            now_bytes = _dir_size_bytes(MODELS_ROOT) + _dir_size_bytes(hf_cache_dir)
+            now_t = time.time()
+            dt = max(now_t - prev_t, 0.5)
+            speed_mbps = max(0.0, (now_bytes - prev_bytes) / dt / (1024 ** 2))
+            prev_bytes = now_bytes
+            prev_t = now_t
+
+            # Cap measured bytes against expected ~32.5 GB
+            ratio = min(1.0, now_bytes / float(EXPECTED_DOWNLOAD_BYTES))
+            pct = 22 + int(ratio * 60)
+            gb_done = now_bytes / (1024 ** 3)
+            gb_total = EXPECTED_DOWNLOAD_BYTES / (1024 ** 3)
+            msg = f"下载模型 {gb_done:.1f}/{gb_total:.1f} GB ({int(ratio * 100)}%)"
+            if speed_mbps >= 1.0:
+                msg += f" · {speed_mbps:.0f} MB/s"
+            STATE.set_load(pct, "正在拉取模型权重", msg)
+
+    watcher = threading.Thread(target=_watch_download, daemon=True)
+    watcher.start()
+    try:
+        nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
+        nf4_dir.mkdir(parents=True, exist_ok=True)
+        for fname in (
+            "audio_vae_nf4.safetensors",
+            "video_vae_nf4.safetensors",
+            "minimax-h3-text-encoder-nf4.safetensors",
+            "minimax-h3-fl2va-nf4.safetensors",
+        ):
+            hf_hub_download(
+                repo_id="DiffSynth-Studio/MiniMax-H3-NF4",
+                filename=fname,
+                local_dir=str(nf4_dir),
+            )
+
+        proc_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3"
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_download(
+            repo_id="MiniMaxAI/MiniMax-H3",
+            allow_patterns=["FL2VA/processor/*"],
+            local_dir=str(proc_dir),
+        )
+
+        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(
+            MODEL_MODE, TURBO_LORA_MAP["turbo_8step"]
+        )
+        if lora_repo and lora_file:
+            lora_dir = MODELS_ROOT / "lightx2v" / "Minimax-h3-Turbo"
+            lora_dir.mkdir(parents=True, exist_ok=True)
+            hf_hub_download(
+                repo_id=lora_repo,
+                filename=lora_file,
+                local_dir=str(lora_dir),
+            )
+    finally:
+        stop_event.set()
+        watcher.join(timeout=2.0)
+
+
 def load_pipeline_worker() -> None:
     try:
         _refresh_gpu_stats()
         if MOCK_MODE:
-            with STATE.lock:
-                STATE.model_status = "loading"
-                STATE.model_message = "模拟模式初始化中..."
-            time.sleep(0.5)
+            for pct, msg in (
+                (20, "模拟模式: 检查依赖..."),
+                (55, "模拟模式: 校验权重 18.2/32.5 GB..."),
+                (85, "模拟模式: 加载进显存..."),
+            ):
+                STATE.set_load(pct, "模拟加载中", msg)
+                time.sleep(0.3)
             with STATE.lock:
                 STATE.model_status = "ready"
+                STATE.load_progress = 100
+                STATE.load_stage = "就绪"
                 STATE.model_message = f"模拟模式就绪 ({MODEL_MODE})"
             return
 
+        _ensure_ml_environment()
+        _refresh_gpu_stats()
+
         import psutil
         import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("未检测到 CUDA GPU，请在 Colab 菜单：代码执行程序 -> 更改运行时类型 -> 选择 A100 或 H100 GPU。")
+
+        _predownload_models_with_progress()
+
+        STATE.set_load(84, "加载模型到显卡", "正在将 MiniMax-H3 权重载入 GPU 显存...")
         from diffsynth.pipelines.minimax_h3_audio_video import (
             MiniMaxH3Pipeline,
             ModelConfig,
         )
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("未检测到 CUDA GPU，请在 Colab 修改运行时类型为 A100 / H100 / L4 GPU。")
 
         _, total_bytes = torch.cuda.mem_get_info("cuda")
         total_gb = total_bytes / (1024 ** 3)
@@ -248,38 +431,19 @@ def load_pipeline_worker() -> None:
             "computation_device": "cuda",
         }
 
-        with STATE.lock:
-            STATE.model_message = "正在从 HuggingFace 拉取并加载 MiniMax-H3 NF4 权重 (~26GB)..."
+        nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
+        proc_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3" / "FL2VA" / "processor"
 
         pipe = MiniMaxH3Pipeline.from_pretrained(
             torch_dtype=torch.bfloat16,
             device="cuda",
             model_configs=[
-                ModelConfig(
-                    model_id="DiffSynth-Studio/MiniMax-H3-NF4",
-                    origin_file_pattern="minimax-h3-fl2va-nf4.safetensors",
-                    **vram_config,
-                ),
-                ModelConfig(
-                    model_id="DiffSynth-Studio/MiniMax-H3-NF4",
-                    origin_file_pattern="minimax-h3-text-encoder-nf4.safetensors",
-                    **vram_config,
-                ),
-                ModelConfig(
-                    model_id="DiffSynth-Studio/MiniMax-H3-NF4",
-                    origin_file_pattern="video_vae_nf4.safetensors",
-                    **vram_config,
-                ),
-                ModelConfig(
-                    model_id="DiffSynth-Studio/MiniMax-H3-NF4",
-                    origin_file_pattern="audio_vae_nf4.safetensors",
-                    **vram_config,
-                ),
+                ModelConfig(path=str(nf4_dir / "minimax-h3-fl2va-nf4.safetensors"), **vram_config),
+                ModelConfig(path=str(nf4_dir / "minimax-h3-text-encoder-nf4.safetensors"), **vram_config),
+                ModelConfig(path=str(nf4_dir / "video_vae_nf4.safetensors"), **vram_config),
+                ModelConfig(path=str(nf4_dir / "audio_vae_nf4.safetensors"), **vram_config),
             ],
-            processor_config=ModelConfig(
-                model_id="MiniMaxAI/MiniMax-H3",
-                origin_file_pattern="FL2VA/processor/",
-            ),
+            processor_config=ModelConfig(path=str(proc_dir)),
             vram_limit=vram_limit,
         )
 
@@ -287,21 +451,21 @@ def load_pipeline_worker() -> None:
             MODEL_MODE, TURBO_LORA_MAP["turbo_8step"]
         )
         if lora_repo and lora_file:
-            with STATE.lock:
-                STATE.model_message = f"正在加载加速 LoRA ({MODEL_MODE})..."
-            pipe.load_lora(
-                pipe.dit,
-                ModelConfig(model_id=lora_repo, origin_file_pattern=lora_file),
-            )
+            STATE.set_load(95, "加载加速 LoRA", f"正在挂载 Turbo 加速模块 ({MODEL_MODE})...")
+            lora_path = MODELS_ROOT / "lightx2v" / "Minimax-h3-Turbo" / lora_file
+            pipe.load_lora(pipe.dit, ModelConfig(path=str(lora_path)))
 
         STATE.pipe = pipe
         _refresh_gpu_stats()
         with STATE.lock:
             STATE.model_status = "ready"
+            STATE.load_progress = 100
+            STATE.load_stage = "就绪"
             STATE.model_message = f"模型就绪 ({MODEL_MODE} · {STATE.gpu_name})"
     except Exception as exc:
         with STATE.lock:
             STATE.model_status = "error"
+            STATE.load_stage = "启动失败"
             STATE.model_message = f"模型加载失败: {exc}"
 
 
@@ -338,10 +502,9 @@ def generation_worker() -> None:
                 task["stage"] = "准备推理参数..."
                 STATE.save_tasks_to_disk()
 
-            # Wait briefly if model is still warming up
             while STATE.model_status == "loading":
                 with STATE.lock:
-                    task["stage"] = f"等待模型加载完成: {STATE.model_message}"
+                    task["stage"] = f"等待模型准备 ({STATE.load_progress}%): {STATE.model_message}"
                 time.sleep(2.0)
 
             if STATE.model_status != "ready":
@@ -432,7 +595,6 @@ def generation_worker() -> None:
                 task["duration_sec"] = elapsed
                 task["file_size"] = fsize
                 task["video_url"] = f"/api/videos/{task_id}.mp4"
-                # Strip bulky base64 inputs after completion to keep tasks.json tiny
                 task["params"].pop("first_frame_b64", None)
                 task["params"].pop("last_frame_b64", None)
                 STATE.save_tasks_to_disk()
@@ -504,20 +666,23 @@ def health(
 ) -> Dict[str, Any]:
     _refresh_gpu_stats()
     provided = (x_access_token or token or "").strip()
-    return {
-        "ok": True,
-        "version": APP_VERSION,
-        "auth_ok": provided == ACCESS_PIN,
-        "model_status": STATE.model_status,
-        "model_message": STATE.model_message,
-        "model_mode": MODEL_MODE,
-        "gpu_name": STATE.gpu_name,
-        "vram_total_gb": STATE.vram_total_gb,
-        "vram_used_gb": STATE.vram_used_gb,
-        "queue_size": STATE.task_queue.qsize(),
-        "active_task_id": STATE.active_task_id,
-        "public_url": get_public_url(),
-    }
+    with STATE.lock:
+        return {
+            "ok": True,
+            "version": APP_VERSION,
+            "auth_ok": provided == ACCESS_PIN,
+            "model_status": STATE.model_status,
+            "load_progress": STATE.load_progress,
+            "load_stage": STATE.load_stage,
+            "model_message": STATE.model_message,
+            "model_mode": MODEL_MODE,
+            "gpu_name": STATE.gpu_name,
+            "vram_total_gb": STATE.vram_total_gb,
+            "vram_used_gb": STATE.vram_used_gb,
+            "queue_size": STATE.task_queue.qsize(),
+            "active_task_id": STATE.active_task_id,
+            "public_url": get_public_url(),
+        }
 
 
 @app.post("/internal/public-url")
@@ -669,7 +834,7 @@ def connect_bridge(request: Request, token: Optional[str] = Query(default=None))
     status_badge = (
         f"✅ 模型就绪 ({STATE.gpu_name})"
         if STATE.model_status == "ready"
-        else f"⏳ {STATE.model_message}"
+        else f"⏳ {STATE.load_progress}% · {STATE.model_message}"
     )
 
     html = f"""<!doctype html>
@@ -713,7 +878,7 @@ def connect_bridge(request: Request, token: Optional[str] = Query(default=None))
   <div class="card">
     <div class="badge">{status_badge}</div>
     <h1>MiniMax-H3 手机直连</h1>
-    <p>点击下方按钮即可自动打开手机上的「H3生视频」App 并完成配置，无需任何登录。</p>
+    <p>通道已打通！现在就会在 App 内自动显示下载与加载进度，无需等待网页。</p>
     <a class="btn btn-primary" href="{intent_uri}">🚀 一键打开 H3生视频 App</a>
     <a class="btn btn-secondary" href="{custom_uri}">备用唤起链接</a>
     <div class="code-box" id="connCode">{custom_uri}</div>
