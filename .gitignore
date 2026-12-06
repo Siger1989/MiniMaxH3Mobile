@@ -1,0 +1,10 @@
+android/h3-release.jks
+android/keystore.properties
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+output-apk/
+**/__pycache__/
+*.pyc
+.DS_Store
