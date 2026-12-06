@@ -52,7 +52,8 @@ public class MainActivity extends Activity {
     private static final String KEY_LOCAL_HISTORY = "local_history_json";
 
     private static final String DEFAULT_PIN = "h3-8888";
-    private static final String DEFAULT_COLAB_URL = "https://colab.research.google.com/";
+    private static final String OLD_COLAB_URL = "https://colab.research.google.com/";
+    private static final String DEFAULT_COLAB_URL = "https://colab.research.google.com/github/Siger1989/MiniMaxH3Mobile/blob/main/colab/minimax_h3_colab_server.ipynb";
 
     private static final int REQ_PICK_FIRST = 1001;
     private static final int REQ_PICK_LAST = 1002;
@@ -71,6 +72,8 @@ public class MainActivity extends Activity {
     private TextView tvClipboardMsg;
     private Button btnApplyClipboard;
     private LinearLayout cardQuickGuide;
+    private Button btnHeroLaunchColab;
+    private Button btnHeroPasteLink;
 
     private EditText etPrompt;
     private TextView btnSamplePrompt;
@@ -142,6 +145,9 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (OLD_COLAB_URL.equals(prefs.getString(KEY_COLAB_URL, ""))) {
+            prefs.edit().putString(KEY_COLAB_URL, DEFAULT_COLAB_URL).apply();
+        }
         activeTaskId = prefs.getString(KEY_ACTIVE_TASK, null);
 
         bindViews();
@@ -198,6 +204,8 @@ public class MainActivity extends Activity {
         tvClipboardMsg = findViewById(R.id.tvClipboardMsg);
         btnApplyClipboard = findViewById(R.id.btnApplyClipboard);
         cardQuickGuide = findViewById(R.id.cardQuickGuide);
+        btnHeroLaunchColab = findViewById(R.id.btnHeroLaunchColab);
+        btnHeroPasteLink = findViewById(R.id.btnHeroPasteLink);
 
         etPrompt = findViewById(R.id.etPrompt);
         btnSamplePrompt = findViewById(R.id.btnSamplePrompt);
@@ -252,17 +260,9 @@ public class MainActivity extends Activity {
     }
 
     private void setupListeners() {
-        btnOpenColab.setOnClickListener(v -> {
-            String colabUrl = prefs.getString(KEY_COLAB_URL, DEFAULT_COLAB_URL);
-            if (colabUrl == null || colabUrl.trim().isEmpty()) {
-                colabUrl = DEFAULT_COLAB_URL;
-            }
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(colabUrl)));
-            } catch (Exception e) {
-                toast("无法打开浏览器: " + e.getMessage());
-            }
-        });
+        btnOpenColab.setOnClickListener(v -> openColabInBrowser());
+        btnHeroLaunchColab.setOnClickListener(v -> openColabInBrowser());
+        btnHeroPasteLink.setOnClickListener(v -> pasteOrOpenConnectDialog());
 
         btnSettings.setOnClickListener(v -> showSettingsDialog());
 
@@ -318,6 +318,62 @@ public class MainActivity extends Activity {
         btnSaveGallery.setOnClickListener(v -> saveCurrentVideoToGallery());
         btnShareVideo.setOnClickListener(v -> shareCurrentVideo());
         btnRefreshTasks.setOnClickListener(v -> fetchRemoteTasks());
+    }
+
+    private void openColabInBrowser() {
+        String colabUrl = prefs.getString(KEY_COLAB_URL, DEFAULT_COLAB_URL);
+        if (colabUrl == null || colabUrl.trim().isEmpty()) {
+            colabUrl = DEFAULT_COLAB_URL;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(colabUrl)));
+        } catch (Exception e) {
+            toast("无法打开浏览器: " + e.getMessage());
+        }
+    }
+
+    private void pasteOrOpenConnectDialog() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence cs = clip.getItemAt(0).coerceToText(this);
+                    if (cs != null) {
+                        String text = cs.toString().trim();
+                        if (applyConnectStringIfValid(text)) {
+                            bannerClipboard.setVisibility(View.GONE);
+                            toast("已识别连接口令，正在连接...");
+                            checkHealthOnce(true);
+                            return;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        showSettingsDialog();
+    }
+
+    private boolean applyConnectStringIfValid(String text) {
+        if (text == null || text.isEmpty()) return false;
+        String foundUrl = null;
+        String foundPin = null;
+        if (text.startsWith("minimaxh3://connect")) {
+            Uri uri = Uri.parse(text);
+            foundUrl = uri.getQueryParameter("url");
+            foundPin = uri.getQueryParameter("token");
+        } else if (text.startsWith("https://") && text.contains("trycloudflare.com")) {
+            int idx = text.indexOf("/connect");
+            foundUrl = idx > 0 ? text.substring(0, idx) : text;
+            Uri uri = Uri.parse(text);
+            foundPin = uri.getQueryParameter("token");
+        }
+        if (foundUrl != null && !foundUrl.trim().isEmpty()) {
+            saveConnectionConfig(foundUrl, foundPin);
+            return true;
+        }
+        return false;
     }
 
     private void updateOptionPillsUI() {

@@ -126,7 +126,7 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
-            <!-- First-Time / Offline Quick Guide Banner -->
+            <!-- First-Time / Offline Quick Launch Card -->
             <LinearLayout
                 android:id="@+id/cardQuickGuide"
                 android:layout_width="match_parent"
@@ -140,9 +140,9 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="💡 每次使用只需 2 步："
+                    android:text="🔌 尚未连接服务 · 小白 2 步启动"
                     android:textColor="#60A5FA"
-                    android:textSize="14sp"
+                    android:textSize="15sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -150,7 +150,30 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:lineSpacingExtra="3dp"
-                    android:text="1. 点右上角「⚡ 开Colab」，在网页里点「全部运行」。\n2. 跑起来后点网页里的蓝色「一键连回 App」按钮即可，不用输密码或登录。"
+                    android:text="1. 点下方按钮打开 Colab 网页，只需点左侧 ▶ 播放键。\n2. 等约 2 分钟出现蓝色大按钮，点一下就自动连回本 App！"
+                    android:textColor="#C9D1D9"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnHeroLaunchColab"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_btn_primary"
+                    android:text="🚀 第 1 步：点我一键打开 Colab 启动服务"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnHeroPasteLink"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:text="📋 已在网页复制口令？点此一键粘贴连接"
+                    android:textAllCaps="false"
                     android:textColor="#C9D1D9"
                     android:textSize="13sp" />
             </LinearLayout>
