@@ -368,20 +368,22 @@ def _predownload_models_with_progress(precision: str, mode: str) -> None:
     watcher = threading.Thread(target=_watch_download, daemon=True)
     watcher.start()
     try:
-        comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
-        comfy_dir.mkdir(parents=True, exist_ok=True)
-        # Always use native lossless FP16/FP32 VAEs for clean video & audio decoding
+        minimax_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3"
+        minimax_dir.mkdir(parents=True, exist_ok=True)
+        # Always use official lossless Video/Audio VAEs from MiniMaxAI/MiniMax-H3
         for vae_name in (
-            "vae/minimax_h3_audio_vae_fp32.safetensors",
-            "vae/minimax_h3_video_vae_fp16.safetensors",
+            "FL2VA/audio_vae/model.safetensors",
+            "FL2VA/video_vae/source/model.safetensors",
         ):
             hf_hub_download(
-                repo_id="Comfy-Org/MiniMax-H3",
+                repo_id="MiniMaxAI/MiniMax-H3",
                 filename=vae_name,
-                local_dir=str(comfy_dir),
+                local_dir=str(minimax_dir),
             )
 
         if precision == "int8_hq":
+            comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
+            comfy_dir.mkdir(parents=True, exist_ok=True)
             for fname in (
                 "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
                 "diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors",
@@ -524,11 +526,12 @@ def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mo
             "computation_device": "cuda",
         }
 
-        proc_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3" / "FL2VA" / "processor"
-        comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
-        video_vae_path = comfy_dir / "vae" / "minimax_h3_video_vae_fp16.safetensors"
-        audio_vae_path = comfy_dir / "vae" / "minimax_h3_audio_vae_fp32.safetensors"
+        minimax_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3"
+        proc_dir = minimax_dir / "FL2VA" / "processor"
+        video_vae_path = minimax_dir / "FL2VA" / "video_vae" / "source" / "model.safetensors"
+        audio_vae_path = minimax_dir / "FL2VA" / "audio_vae" / "model.safetensors"
         if resolved_prec == "int8_hq":
+            comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
             model_configs = [
                 ModelConfig(path=str(comfy_dir / "diffusion_models" / "minimax_h3_fl2va_int8_convrot.safetensors"), **vram_config),
                 ModelConfig(path=str(comfy_dir / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"), **vram_config),
