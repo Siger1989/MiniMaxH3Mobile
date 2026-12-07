@@ -52,13 +52,13 @@ DURATION_FRAMES = {
 TURBO_LORA_MAP = {
     "turbo_8step": (
         "lightx2v/Minimax-h3-Turbo",
-        "minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors",
+        "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors",
         8,
         6.0,
     ),
     "turbo_4step": (
         "lightx2v/Minimax-h3-Turbo",
-        "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors",
+        "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
         4,
         6.0,
     ),
