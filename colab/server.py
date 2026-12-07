@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 ACCESS_PIN = os.environ.get("H3_ACCESS_PIN", "h3-8888").strip() or "h3-8888"
 OUTPUT_DIR = Path(os.environ.get("H3_OUTPUT_DIR", "/content/h3_outputs"))
 MODELS_ROOT = Path(os.environ.get("H3_MODELS_ROOT", "/content/h3_app/models"))
@@ -117,6 +117,7 @@ class State:
         self.model_mode = os.environ.get("H3_MODEL_MODE", "turbo_8step").strip() or "turbo_8step"
         self.requested_precision = os.environ.get("H3_MODEL_PRECISION", "auto").strip() or "auto"
         self.active_precision = "nf4_fast"
+        self.lora_patched_tensors = 0
         self.gpu_name = "检测中..."
         self.vram_total_gb = 0.0
         self.vram_used_gb = 0.0
@@ -367,12 +368,21 @@ def _predownload_models_with_progress(precision: str, mode: str) -> None:
     watcher = threading.Thread(target=_watch_download, daemon=True)
     watcher.start()
     try:
+        comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
+        comfy_dir.mkdir(parents=True, exist_ok=True)
+        # Always use native lossless FP16/FP32 VAEs for clean video & audio decoding
+        for vae_name in (
+            "vae/minimax_h3_audio_vae_fp32.safetensors",
+            "vae/minimax_h3_video_vae_fp16.safetensors",
+        ):
+            hf_hub_download(
+                repo_id="Comfy-Org/MiniMax-H3",
+                filename=vae_name,
+                local_dir=str(comfy_dir),
+            )
+
         if precision == "int8_hq":
-            comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
-            comfy_dir.mkdir(parents=True, exist_ok=True)
             for fname in (
-                "vae/minimax_h3_audio_vae_fp32.safetensors",
-                "vae/minimax_h3_video_vae_fp16.safetensors",
                 "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
                 "diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors",
             ):
@@ -385,8 +395,6 @@ def _predownload_models_with_progress(precision: str, mode: str) -> None:
             nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
             nf4_dir.mkdir(parents=True, exist_ok=True)
             for fname in (
-                "audio_vae_nf4.safetensors",
-                "video_vae_nf4.safetensors",
                 "minimax-h3-text-encoder-nf4.safetensors",
                 "minimax-h3-fl2va-nf4.safetensors",
             ):
@@ -517,21 +525,23 @@ def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mo
         }
 
         proc_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3" / "FL2VA" / "processor"
+        comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
+        video_vae_path = comfy_dir / "vae" / "minimax_h3_video_vae_fp16.safetensors"
+        audio_vae_path = comfy_dir / "vae" / "minimax_h3_audio_vae_fp32.safetensors"
         if resolved_prec == "int8_hq":
-            comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
             model_configs = [
                 ModelConfig(path=str(comfy_dir / "diffusion_models" / "minimax_h3_fl2va_int8_convrot.safetensors"), **vram_config),
                 ModelConfig(path=str(comfy_dir / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"), **vram_config),
-                ModelConfig(path=str(comfy_dir / "vae" / "minimax_h3_video_vae_fp16.safetensors"), **vram_config),
-                ModelConfig(path=str(comfy_dir / "vae" / "minimax_h3_audio_vae_fp32.safetensors"), **vram_config),
+                ModelConfig(path=str(video_vae_path), **vram_config),
+                ModelConfig(path=str(audio_vae_path), **vram_config),
             ]
         else:
             nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
             model_configs = [
                 ModelConfig(path=str(nf4_dir / "minimax-h3-fl2va-nf4.safetensors"), **vram_config),
                 ModelConfig(path=str(nf4_dir / "minimax-h3-text-encoder-nf4.safetensors"), **vram_config),
-                ModelConfig(path=str(nf4_dir / "video_vae_nf4.safetensors"), **vram_config),
-                ModelConfig(path=str(nf4_dir / "audio_vae_nf4.safetensors"), **vram_config),
+                ModelConfig(path=str(video_vae_path), **vram_config),
+                ModelConfig(path=str(audio_vae_path), **vram_config),
             ]
 
         pipe = MiniMaxH3Pipeline.from_pretrained(
@@ -542,20 +552,26 @@ def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mo
             vram_limit=vram_limit,
         )
 
+        patched_count = 0
         lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(mode, TURBO_LORA_MAP["turbo_8step"])
         if lora_repo and lora_file:
             STATE.set_load(95, "加载加速 LoRA", f"正在挂载 Turbo 加速模块 ({mode})...")
             lora_path = MODELS_ROOT / "lightx2v" / "Minimax-h3-Turbo" / lora_file
             pipe.load_lora(pipe.dit, ModelConfig(path=str(lora_path)))
+            patched_count = sum(
+                1 for _, m in pipe.dit.named_modules() if getattr(m, "lora_A_weights", None)
+            )
+            print(f"[LoRA] mode={mode} patched_tensors={patched_count}", flush=True)
 
         STATE.pipe = pipe
+        STATE.lora_patched_tensors = patched_count
         _refresh_gpu_stats()
         prec_label = "INT8高画质" if resolved_prec == "int8_hq" else "NF4轻量版"
         with STATE.lock:
             STATE.model_status = "ready"
             STATE.load_progress = 100
             STATE.load_stage = "就绪"
-            STATE.model_message = f"模型就绪 ({prec_label} · {mode} · {STATE.gpu_name})"
+            STATE.model_message = f"模型就绪 ({prec_label} · {mode} · LoRA={patched_count} · {STATE.gpu_name})"
     except Exception as exc:
         with STATE.lock:
             STATE.model_status = "error"
@@ -669,6 +685,17 @@ def generation_worker() -> None:
 
                 video, audio = STATE.pipe(**call_kwargs)
 
+                if video:
+                    try:
+                        import numpy as np
+                        mid_frame = video[len(video) // 2].convert("RGB")
+                        mid_frame.save(str(OUTPUT_DIR / f"{task_id}.jpg"), format="JPEG", quality=88)
+                        arr = np.asarray(mid_frame, dtype=np.float32)
+                        task["frame_mean"] = round(float(arr.mean()), 1)
+                        task["frame_std"] = round(float(arr.std()), 1)
+                    except Exception:
+                        pass
+
                 with STATE.lock:
                     task["progress"] = 92
                     task["stage"] = "正在导出带音频 MP4..."
@@ -781,6 +808,7 @@ def health(
             "model_mode": STATE.model_mode,
             "model_precision": STATE.active_precision,
             "requested_precision": STATE.requested_precision,
+            "lora_patched_tensors": STATE.lora_patched_tensors,
             "gpu_name": STATE.gpu_name,
             "vram_total_gb": STATE.vram_total_gb,
             "vram_used_gb": STATE.vram_used_gb,
@@ -840,7 +868,11 @@ def enqueue_generate(
     _, _, default_steps, default_shift = TURBO_LORA_MAP.get(
         current_mode, TURBO_LORA_MAP["turbo_8step"]
     )
-    steps = int(req.steps) if req.steps and req.steps > 0 else default_steps
+    if current_mode in ("turbo_8step", "turbo_4step"):
+        # Distilled Turbo LoRAs require their exact trained NFE step count & shift
+        steps = default_steps
+    else:
+        steps = max(20, min(50, int(req.steps))) if req.steps and req.steps > 0 else default_steps
     seed = int(req.seed) if req.seed is not None and req.seed >= 0 else int(time.time()) % 1000000
 
     task_id = uuid.uuid4().hex[:12]
@@ -917,6 +949,15 @@ def get_task(task_id: str, _token: str = Depends(_check_token)) -> Dict[str, Any
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
         return _public_task_view(task)
+
+
+@app.get("/api/tasks/{task_id}/preview.jpg")
+def preview_frame(task_id: str, _token: str = Depends(_check_token)):
+    safe_id = "".join(ch for ch in task_id if ch.isalnum() or ch in ("-", "_"))
+    jpg = OUTPUT_DIR / f"{safe_id}.jpg"
+    if not jpg.exists():
+        raise HTTPException(status_code=404, detail="预览帧不存在")
+    return FileResponse(path=str(jpg), media_type="image/jpeg")
 
 
 @app.get("/api/videos/{task_id}.mp4")
