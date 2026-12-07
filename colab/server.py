@@ -1,4 +1,5 @@
 import base64
+import gc
 import io
 import json
 import os
@@ -21,9 +22,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 ACCESS_PIN = os.environ.get("H3_ACCESS_PIN", "h3-8888").strip() or "h3-8888"
-MODEL_MODE = os.environ.get("H3_MODEL_MODE", "turbo_8step").strip() or "turbo_8step"
 OUTPUT_DIR = Path(os.environ.get("H3_OUTPUT_DIR", "/content/h3_outputs"))
 MODELS_ROOT = Path(os.environ.get("H3_MODELS_ROOT", "/content/h3_app/models"))
 DIFFSYNTH_DIR = Path(os.environ.get("H3_DIFFSYNTH_DIR", "/content/DiffSynth-Studio"))
@@ -44,9 +44,10 @@ RESOLUTION_PRESETS = {
 }
 
 DURATION_FRAMES = {
-    "short": 56,    # ~2.3s @ 24fps (17*3 + 5)
-    "medium": 124,  # ~5.1s @ 24fps (17*7 + 5)
-    "long": 192,    # ~8.0s @ 24fps (17*11 + 5)
+    "short": 56,     # ~2.3s @ 24fps (17*3 + 5)
+    "medium": 124,   # ~5.2s @ 24fps (17*7 + 5)
+    "long": 243,     # ~10.1s @ 24fps (17*14 + 5)
+    "max15s": 362,   # ~15.1s @ 24fps (17*21 + 5)
 }
 
 TURBO_LORA_MAP = {
@@ -62,11 +63,21 @@ TURBO_LORA_MAP = {
         4,
         6.0,
     ),
-    "standard_50step": (None, None, 50, 12.0),
+    "standard_50step": (None, None, 25, 12.0),
 }
 
-# Total expected download size in bytes (~32.0 GB NF4 + processor + optional LoRA)
-EXPECTED_DOWNLOAD_BYTES = int(32.5 * (1024 ** 3))
+AVAILABLE_COLAB_GPUS = [
+    {"id": "G4", "name": "NVIDIA RTX PRO 6000 (G4)", "vram": "96 GB", "tier": "满血推荐 · INT8高画质15秒极速"},
+    {"id": "H100", "name": "NVIDIA H100", "vram": "80 GB", "tier": "顶级极速 · INT8高画质15秒"},
+    {"id": "A100", "name": "NVIDIA A100", "vram": "40/80 GB", "tier": "高端主力 · INT8高画质"},
+    {"id": "L4", "name": "NVIDIA L4", "vram": "24 GB", "tier": "稳定省算力 · 推荐NF4或INT8卸载"},
+    {"id": "T4", "name": "NVIDIA T4", "vram": "16 GB", "tier": "入门备用 · 仅推荐NF4短片"},
+]
+
+EXPECTED_BYTES_MAP = {
+    "int8_hq": int(62.5 * (1024 ** 3)),
+    "nf4_fast": int(32.5 * (1024 ** 3)),
+}
 
 
 def align_frame_count(frame_count: int) -> int:
@@ -103,10 +114,14 @@ class State:
         self.load_progress = 2
         self.load_stage = "正在初始化服务..."
         self.model_message = "正在初始化推理引擎..."
+        self.model_mode = os.environ.get("H3_MODEL_MODE", "turbo_8step").strip() or "turbo_8step"
+        self.requested_precision = os.environ.get("H3_MODEL_PRECISION", "auto").strip() or "auto"
+        self.active_precision = "nf4_fast"
         self.gpu_name = "检测中..."
         self.vram_total_gb = 0.0
         self.vram_used_gb = 0.0
         self.pipe = None
+        self.is_reloading = False
         self.active_task_id: Optional[str] = None
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.task_queue: "queue.Queue[str]" = queue.Queue()
@@ -158,9 +173,9 @@ STATE = State()
 
 def _refresh_gpu_stats() -> None:
     if MOCK_MODE:
-        STATE.gpu_name = "Mock NVIDIA A100-SXM4-80GB"
-        STATE.vram_total_gb = 80.0
-        STATE.vram_used_gb = 12.4
+        STATE.gpu_name = "Mock NVIDIA RTX PRO 6000 (96GB)"
+        STATE.vram_total_gb = 96.0
+        STATE.vram_used_gb = 18.2
         return
     try:
         import torch
@@ -237,7 +252,6 @@ def _dir_size_bytes(root: Path) -> int:
 
 
 def _ensure_ml_environment() -> None:
-    """Installs DiffSynth-Studio (--no-deps to preserve Colab's PyTorch) and minimal deps."""
     STATE.set_load(6, "安装推理依赖", "正在检查并安装推理依赖（约 30 秒）...")
     need_diffsynth = False
     try:
@@ -265,64 +279,87 @@ def _ensure_ml_environment() -> None:
             check=True,
         )
 
-    STATE.set_load(16, "安装量化与加速库", "正在安装 bitsandbytes / hf_transfer / 音视频库...")
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "-q",
-            "--no-warn-conflicts",
-            "bitsandbytes",
-            "hf_transfer",
-            "huggingface_hub",
-            "entropack",
-            "modelscope",
-            "ftfy",
-            "av",
-            "librosa",
-            "einops",
-            "peft",
-            "accelerate",
-            "safetensors",
-            "imageio[ffmpeg]",
-            "psutil",
-        ],
-        check=True,
-    )
+    need_pkgs = False
+    for mod in ("bitsandbytes", "hf_transfer", "entropack", "comfy_kitchen", "av", "librosa"):
+        try:
+            __import__(mod)
+        except Exception:
+            need_pkgs = True
+            break
+
+    if need_pkgs:
+        STATE.set_load(16, "安装量化与加速库", "正在安装 INT8/NF4 量化与音视频库...")
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--no-warn-conflicts",
+                "bitsandbytes",
+                "hf_transfer",
+                "huggingface_hub",
+                "entropack",
+                "comfy-kitchen",
+                "modelscope",
+                "ftfy",
+                "av",
+                "librosa",
+                "einops",
+                "peft",
+                "accelerate",
+                "safetensors",
+                "imageio[ffmpeg]",
+                "psutil",
+            ],
+            check=True,
+        )
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
     if str(DIFFSYNTH_DIR) not in sys.path:
         sys.path.insert(0, str(DIFFSYNTH_DIR))
-    STATE.set_load(22, "依赖就绪", "推理环境准备完成，即将下载模型...")
+    STATE.set_load(22, "依赖就绪", "推理环境准备完成，即将加载模型...")
 
 
-def _predownload_models_with_progress() -> None:
-    """Pre-downloads NF4 weights directly into MODELS_ROOT/<repo_id> with live GB/%/MBps telemetry."""
+def _resolve_precision(requested: str, vram_gb: float) -> str:
+    req = (requested or "auto").strip().lower()
+    if req in ("int8_hq", "nf4_fast"):
+        return req
+    # Auto: pick INT8-HQ on 36GB+ GPUs (G4 96GB / H100 80GB / A100 40-80GB), NF4 on L4/T4
+    return "int8_hq" if vram_gb >= 36.0 else "nf4_fast"
+
+
+def _predownload_models_with_progress(precision: str, mode: str) -> None:
     from huggingface_hub import hf_hub_download, snapshot_download
 
     MODELS_ROOT.mkdir(parents=True, exist_ok=True)
     stop_event = threading.Event()
-    hf_cache_dir = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+    expected_bytes = EXPECTED_BYTES_MAP.get(precision, EXPECTED_BYTES_MAP["nf4_fast"])
+
+    def _target_root() -> Path:
+        if precision == "int8_hq":
+            return MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
+        return MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
 
     def _watch_download() -> None:
-        prev_bytes = _dir_size_bytes(MODELS_ROOT) + _dir_size_bytes(hf_cache_dir)
+        root_dir = _target_root()
+        prev_bytes = _dir_size_bytes(root_dir)
         prev_t = time.time()
+        label = "INT8高画质" if precision == "int8_hq" else "NF4轻量版"
         while not stop_event.is_set():
             time.sleep(1.5)
-            now_bytes = _dir_size_bytes(MODELS_ROOT) + _dir_size_bytes(hf_cache_dir)
+            now_bytes = _dir_size_bytes(root_dir)
             now_t = time.time()
             dt = max(now_t - prev_t, 0.5)
             speed_mbps = max(0.0, (now_bytes - prev_bytes) / dt / (1024 ** 2))
             prev_bytes = now_bytes
             prev_t = now_t
 
-            # Cap measured bytes against expected ~32.5 GB
-            ratio = min(1.0, now_bytes / float(EXPECTED_DOWNLOAD_BYTES))
+            ratio = min(1.0, now_bytes / float(expected_bytes))
             pct = 22 + int(ratio * 60)
             gb_done = now_bytes / (1024 ** 3)
-            gb_total = EXPECTED_DOWNLOAD_BYTES / (1024 ** 3)
-            msg = f"下载模型 {gb_done:.1f}/{gb_total:.1f} GB ({int(ratio * 100)}%)"
+            gb_total = expected_bytes / (1024 ** 3)
+            msg = f"下载{label} {gb_done:.1f}/{gb_total:.1f} GB ({int(ratio * 100)}%)"
             if speed_mbps >= 1.0:
                 msg += f" · {speed_mbps:.0f} MB/s"
             STATE.set_load(pct, "正在拉取模型权重", msg)
@@ -330,19 +367,34 @@ def _predownload_models_with_progress() -> None:
     watcher = threading.Thread(target=_watch_download, daemon=True)
     watcher.start()
     try:
-        nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
-        nf4_dir.mkdir(parents=True, exist_ok=True)
-        for fname in (
-            "audio_vae_nf4.safetensors",
-            "video_vae_nf4.safetensors",
-            "minimax-h3-text-encoder-nf4.safetensors",
-            "minimax-h3-fl2va-nf4.safetensors",
-        ):
-            hf_hub_download(
-                repo_id="DiffSynth-Studio/MiniMax-H3-NF4",
-                filename=fname,
-                local_dir=str(nf4_dir),
-            )
+        if precision == "int8_hq":
+            comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
+            comfy_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "vae/minimax_h3_audio_vae_fp32.safetensors",
+                "vae/minimax_h3_video_vae_fp16.safetensors",
+                "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors",
+            ):
+                hf_hub_download(
+                    repo_id="Comfy-Org/MiniMax-H3",
+                    filename=fname,
+                    local_dir=str(comfy_dir),
+                )
+        else:
+            nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
+            nf4_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "audio_vae_nf4.safetensors",
+                "video_vae_nf4.safetensors",
+                "minimax-h3-text-encoder-nf4.safetensors",
+                "minimax-h3-fl2va-nf4.safetensors",
+            ):
+                hf_hub_download(
+                    repo_id="DiffSynth-Studio/MiniMax-H3-NF4",
+                    filename=fname,
+                    local_dir=str(nf4_dir),
+                )
 
         proc_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3"
         proc_dir.mkdir(parents=True, exist_ok=True)
@@ -352,9 +404,7 @@ def _predownload_models_with_progress() -> None:
             local_dir=str(proc_dir),
         )
 
-        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(
-            MODEL_MODE, TURBO_LORA_MAP["turbo_8step"]
-        )
+        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(mode, TURBO_LORA_MAP["turbo_8step"])
         if lora_repo and lora_file:
             lora_dir = MODELS_ROOT / "lightx2v" / "Minimax-h3-Turbo"
             lora_dir.mkdir(parents=True, exist_ok=True)
@@ -368,24 +418,52 @@ def _predownload_models_with_progress() -> None:
         watcher.join(timeout=2.0)
 
 
-def load_pipeline_worker() -> None:
+def _release_pipeline() -> None:
+    STATE.pipe = None
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mode: Optional[str] = None) -> None:
+    with STATE.lock:
+        if STATE.is_reloading:
+            return
+        STATE.is_reloading = True
+        STATE.model_status = "loading"
+        if requested_precision:
+            STATE.requested_precision = requested_precision
+        if requested_mode and requested_mode in TURBO_LORA_MAP:
+            STATE.model_mode = requested_mode
+        req_prec = STATE.requested_precision
+        mode = STATE.model_mode
+
     try:
         _refresh_gpu_stats()
+        resolved_prec = _resolve_precision(req_prec, STATE.vram_total_gb)
+        STATE.active_precision = resolved_prec
+
         if MOCK_MODE:
             for pct, msg in (
-                (20, "模拟模式: 检查依赖..."),
-                (55, "模拟模式: 校验权重 18.2/32.5 GB..."),
-                (85, "模拟模式: 加载进显存..."),
+                (25, f"模拟模式: 准备 {resolved_prec}..."),
+                (65, f"模拟模式: 校验权重 ({resolved_prec})..."),
+                (90, "模拟模式: 加载进显存..."),
             ):
                 STATE.set_load(pct, "模拟加载中", msg)
-                time.sleep(0.3)
+                time.sleep(0.25)
             with STATE.lock:
                 STATE.model_status = "ready"
                 STATE.load_progress = 100
                 STATE.load_stage = "就绪"
-                STATE.model_message = f"模拟模式就绪 ({MODEL_MODE})"
+                STATE.model_message = f"模拟就绪 ({resolved_prec} · {mode})"
             return
 
+        _release_pipeline()
         _ensure_ml_environment()
         _refresh_gpu_stats()
 
@@ -393,21 +471,28 @@ def load_pipeline_worker() -> None:
         import torch
 
         if not torch.cuda.is_available():
-            raise RuntimeError("未检测到 CUDA GPU，请在 Colab 菜单：代码执行程序 -> 更改运行时类型 -> 选择 A100 或 H100 GPU。")
+            raise RuntimeError("未检测到 CUDA GPU，请在 Colab 更改运行时类型为 G4 / H100 / A100 / L4。")
 
-        _predownload_models_with_progress()
+        _, total_bytes = torch.cuda.mem_get_info("cuda")
+        total_gb = total_bytes / (1024 ** 3)
+        ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+        resolved_prec = _resolve_precision(req_prec, total_gb)
+        STATE.active_precision = resolved_prec
 
-        STATE.set_load(84, "加载模型到显卡", "正在将 MiniMax-H3 权重载入 GPU 显存...")
+        _predownload_models_with_progress(resolved_prec, mode)
+
+        STATE.set_load(84, "加载模型到显卡", f"正在将 {resolved_prec} 权重载入显存...")
         from diffsynth.pipelines.minimax_h3_audio_video import (
             MiniMaxH3Pipeline,
             ModelConfig,
         )
 
-        _, total_bytes = torch.cuda.mem_get_info("cuda")
-        total_gb = total_bytes / (1024 ** 3)
-        ram_gb = psutil.virtual_memory().total / (1024 ** 3)
-
-        if total_gb >= 36.0:
+        # G4 (96GB) / H100 (80GB) / A100 (40-80GB) keep tensors on CPU/CUDA cleanly
+        if total_gb >= 88.0:
+            offload_dev = "cpu"
+            offload_dtype = torch.bfloat16
+            vram_limit = max(20.0, total_gb - 6.0)
+        elif total_gb >= 36.0:
             offload_dev = "cpu"
             offload_dtype = torch.bfloat16
             vram_limit = max(12.0, total_gb - 3.5)
@@ -431,42 +516,54 @@ def load_pipeline_worker() -> None:
             "computation_device": "cuda",
         }
 
-        nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
         proc_dir = MODELS_ROOT / "MiniMaxAI" / "MiniMax-H3" / "FL2VA" / "processor"
-
-        pipe = MiniMaxH3Pipeline.from_pretrained(
-            torch_dtype=torch.bfloat16,
-            device="cuda",
-            model_configs=[
+        if resolved_prec == "int8_hq":
+            comfy_dir = MODELS_ROOT / "Comfy-Org" / "MiniMax-H3"
+            model_configs = [
+                ModelConfig(path=str(comfy_dir / "diffusion_models" / "minimax_h3_fl2va_int8_convrot.safetensors"), **vram_config),
+                ModelConfig(path=str(comfy_dir / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"), **vram_config),
+                ModelConfig(path=str(comfy_dir / "vae" / "minimax_h3_video_vae_fp16.safetensors"), **vram_config),
+                ModelConfig(path=str(comfy_dir / "vae" / "minimax_h3_audio_vae_fp32.safetensors"), **vram_config),
+            ]
+        else:
+            nf4_dir = MODELS_ROOT / "DiffSynth-Studio" / "MiniMax-H3-NF4"
+            model_configs = [
                 ModelConfig(path=str(nf4_dir / "minimax-h3-fl2va-nf4.safetensors"), **vram_config),
                 ModelConfig(path=str(nf4_dir / "minimax-h3-text-encoder-nf4.safetensors"), **vram_config),
                 ModelConfig(path=str(nf4_dir / "video_vae_nf4.safetensors"), **vram_config),
                 ModelConfig(path=str(nf4_dir / "audio_vae_nf4.safetensors"), **vram_config),
-            ],
+            ]
+
+        pipe = MiniMaxH3Pipeline.from_pretrained(
+            torch_dtype=torch.bfloat16,
+            device="cuda",
+            model_configs=model_configs,
             processor_config=ModelConfig(path=str(proc_dir)),
             vram_limit=vram_limit,
         )
 
-        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(
-            MODEL_MODE, TURBO_LORA_MAP["turbo_8step"]
-        )
+        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(mode, TURBO_LORA_MAP["turbo_8step"])
         if lora_repo and lora_file:
-            STATE.set_load(95, "加载加速 LoRA", f"正在挂载 Turbo 加速模块 ({MODEL_MODE})...")
+            STATE.set_load(95, "加载加速 LoRA", f"正在挂载 Turbo 加速模块 ({mode})...")
             lora_path = MODELS_ROOT / "lightx2v" / "Minimax-h3-Turbo" / lora_file
             pipe.load_lora(pipe.dit, ModelConfig(path=str(lora_path)))
 
         STATE.pipe = pipe
         _refresh_gpu_stats()
+        prec_label = "INT8高画质" if resolved_prec == "int8_hq" else "NF4轻量版"
         with STATE.lock:
             STATE.model_status = "ready"
             STATE.load_progress = 100
             STATE.load_stage = "就绪"
-            STATE.model_message = f"模型就绪 ({MODEL_MODE} · {STATE.gpu_name})"
+            STATE.model_message = f"模型就绪 ({prec_label} · {mode} · {STATE.gpu_name})"
     except Exception as exc:
         with STATE.lock:
             STATE.model_status = "error"
             STATE.load_stage = "启动失败"
             STATE.model_message = f"模型加载失败: {exc}"
+    finally:
+        with STATE.lock:
+            STATE.is_reloading = False
 
 
 def _make_progress_wrapper(task_id: str, total_steps: int):
@@ -563,6 +660,7 @@ def generation_worker() -> None:
                     "num_inference_steps": steps,
                     "seed": seed,
                     "flow_shift": flow_shift,
+                    "tiled": True,
                     "progress_bar_cmd": _make_progress_wrapper(task_id, steps),
                 }
                 if keyframes:
@@ -655,6 +753,11 @@ class GenerateRequest(BaseModel):
     last_frame_b64: Optional[str] = None
 
 
+class SwitchModelRequest(BaseModel):
+    precision: str = "auto"  # auto | int8_hq | nf4_fast
+    mode: str = "turbo_8step"  # turbo_8step | turbo_4step | standard_50step
+
+
 class PublicUrlRequest(BaseModel):
     public_url: str
 
@@ -675,14 +778,39 @@ def health(
             "load_progress": STATE.load_progress,
             "load_stage": STATE.load_stage,
             "model_message": STATE.model_message,
-            "model_mode": MODEL_MODE,
+            "model_mode": STATE.model_mode,
+            "model_precision": STATE.active_precision,
+            "requested_precision": STATE.requested_precision,
             "gpu_name": STATE.gpu_name,
             "vram_total_gb": STATE.vram_total_gb,
             "vram_used_gb": STATE.vram_used_gb,
+            "available_gpus": AVAILABLE_COLAB_GPUS,
             "queue_size": STATE.task_queue.qsize(),
             "active_task_id": STATE.active_task_id,
             "public_url": get_public_url(),
         }
+
+
+@app.post("/api/switch-model")
+def switch_model(
+    req: SwitchModelRequest, _token: str = Depends(_check_token)
+) -> Dict[str, Any]:
+    precision = req.precision.strip().lower()
+    if precision not in ("auto", "int8_hq", "nf4_fast"):
+        raise HTTPException(status_code=400, detail="不支持的模型精度选项")
+    mode = req.mode.strip()
+    if mode not in TURBO_LORA_MAP:
+        raise HTTPException(status_code=400, detail="不支持的推理模式")
+    with STATE.lock:
+        if STATE.active_task_id is not None:
+            raise HTTPException(status_code=409, detail="当前有视频正在渲染，请等待完成后再切换模型")
+        if STATE.is_reloading:
+            raise HTTPException(status_code=409, detail="模型正在切换加载中，请稍候")
+
+    threading.Thread(
+        target=load_pipeline_worker, args=(precision, mode), daemon=True
+    ).start()
+    return {"ok": True, "precision": precision, "mode": mode}
 
 
 @app.post("/internal/public-url")
@@ -707,8 +835,10 @@ def enqueue_generate(
     width, height = RESOLUTION_PRESETS[(aspect, quality)]
     num_frames = align_frame_count(DURATION_FRAMES[duration])
 
+    with STATE.lock:
+        current_mode = STATE.model_mode
     _, _, default_steps, default_shift = TURBO_LORA_MAP.get(
-        MODEL_MODE, TURBO_LORA_MAP["turbo_8step"]
+        current_mode, TURBO_LORA_MAP["turbo_8step"]
     )
     steps = int(req.steps) if req.steps and req.steps > 0 else default_steps
     seed = int(req.seed) if req.seed is not None and req.seed >= 0 else int(time.time()) % 1000000

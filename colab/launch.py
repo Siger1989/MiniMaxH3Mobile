@@ -13,6 +13,7 @@ from pathlib import Path
 from IPython.display import HTML, display
 
 MODEL_MODE = os.environ.get("H3_MODEL_MODE", "turbo_8step").strip() or "turbo_8step"
+MODEL_PRECISION = os.environ.get("H3_MODEL_PRECISION", "auto").strip() or "auto"
 ACCESS_PIN = os.environ.get("H3_ACCESS_PIN", "h3-8888").strip() or "h3-8888"
 SAVE_TO_DRIVE = os.environ.get("H3_SAVE_TO_DRIVE", "0") == "1"
 RAW_BASE = "https://raw.githubusercontent.com/Siger1989/MiniMaxH3Mobile/main/colab"
@@ -59,6 +60,7 @@ if SAVE_TO_DRIVE:
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 os.environ["H3_MODEL_MODE"] = MODEL_MODE
+os.environ["H3_MODEL_PRECISION"] = MODEL_PRECISION
 os.environ["H3_ACCESS_PIN"] = ACCESS_PIN
 os.environ["H3_OUTPUT_DIR"] = OUTPUT_DIR
 os.environ["DIFFSYNTH_DOWNLOAD_SOURCE"] = "huggingface"
