@@ -50,14 +50,14 @@ public class MainActivity extends Activity {
 
     private static final String PREFS_NAME = "h3_mobile_prefs";
     private static final String KEY_SCHEMA_VER = "prefs_schema_version";
-    private static final int PREFS_SCHEMA_VERSION = 4;
+    private static final int PREFS_SCHEMA_VERSION = 5;
     private static final String KEY_SERVER_URL = "server_url";
     private static final String KEY_ACCESS_PIN = "access_pin";
     private static final String KEY_COLAB_URL = "colab_url";
     private static final String KEY_ACTIVE_TASK = "active_task_id";
     private static final String KEY_LOCAL_HISTORY = "local_history_json";
 
-    private static final String DEFAULT_SERVER_URL = "https://flexibility-nov-choice-contents.trycloudflare.com";
+    private static final String DEFAULT_SERVER_URL = "https://prince-specialized-regarding-except.trycloudflare.com";
     private static final String DEFAULT_PIN = "h3-8888";
     private static final String DEFAULT_COLAB_URL = "https://colab.research.google.com/drive/1xiyiyE5LpsIrRH9P8_1-a8htozTnPDGS";
 
@@ -118,13 +118,13 @@ public class MainActivity extends Activity {
     private String selectedAspect = "16:9";
     private String selectedDuration = "medium";
     private String selectedQuality = "fast";
-    private int selectedSteps = 8;
+    private int selectedSteps = 4;
     private long healthPollIntervalMs = 10000L;
 
     private String lastGpuName = "未连接";
     private String lastModelPrecision = "nf4_fast";
     private String lastRequestedPrecision = "auto";
-    private String lastModelMode = "turbo_8step";
+    private String lastModelMode = "turbo_4step";
 
     private String firstFrameB64 = null;
     private String lastFrameB64 = null;
@@ -352,9 +352,24 @@ public class MainActivity extends Activity {
         pillQualFast.setOnClickListener(v -> { selectedQuality = "fast"; updateOptionPillsUI(); });
         pillQualHd.setOnClickListener(v -> { selectedQuality = "hd"; updateOptionPillsUI(); });
 
-        pillStep4.setOnClickListener(v -> { selectedSteps = 4; updateOptionPillsUI(); });
-        pillStep8.setOnClickListener(v -> { selectedSteps = 8; updateOptionPillsUI(); });
-        pillStep25.setOnClickListener(v -> { selectedSteps = 25; updateOptionPillsUI(); });
+        pillStep4.setOnClickListener(v -> {
+            selectedSteps = 4;
+            updateOptionPillsUI();
+            if (!"turbo_4step".equals(lastModelMode) && !getServerUrl().isEmpty()) {
+                switchServerModel(lastRequestedPrecision, "turbo_4step");
+            }
+        });
+        pillStep8.setOnClickListener(v -> {
+            selectedSteps = 4;
+            updateOptionPillsUI();
+        });
+        pillStep25.setOnClickListener(v -> {
+            selectedSteps = 20;
+            updateOptionPillsUI();
+            if (!"standard_50step".equals(lastModelMode) && !getServerUrl().isEmpty()) {
+                switchServerModel(lastRequestedPrecision, "standard_50step");
+            }
+        });
 
         btnGenerate.setOnClickListener(v -> submitGenerationTask());
 
@@ -432,9 +447,9 @@ public class MainActivity extends Activity {
         stylePill(pillQualFast, "fast".equals(selectedQuality));
         stylePill(pillQualHd, "hd".equals(selectedQuality));
 
-        stylePill(pillStep4, selectedSteps == 4);
-        stylePill(pillStep8, selectedSteps == 8);
-        stylePill(pillStep25, selectedSteps == 25);
+        stylePill(pillStep4, selectedSteps <= 8);
+        stylePill(pillStep8, false);
+        stylePill(pillStep25, selectedSteps >= 20);
     }
 
     private void stylePill(Button btn, boolean selected) {
@@ -538,18 +553,19 @@ public class MainActivity extends Activity {
         box.addView(tvCurr);
 
         TextView tvGpuListTitle = new TextView(this);
-        tvGpuListTitle.setText("\n可用 Colab 显卡清单（需在 Colab 页面更改运行时类型）：");
+        tvGpuListTitle.setText("\nColab 显卡清单（笔记本默认 H100/A100 优先，切卡需在 Colab 点「代码执行程序 → 更改运行时类型」）：");
         tvGpuListTitle.setTextColor(0xFF93C5FD);
         tvGpuListTitle.setTextSize(13);
         box.addView(tvGpuListTitle);
 
         TextView tvGpuList = new TextView(this);
         tvGpuList.setText(
-                "• G4 (RTX PRO 6000 · 96GB)：满血推荐，INT8+15秒极速\n"
-                + "• H100 (80GB)：顶级极速，INT8+15秒流畅\n"
-                + "• A100 (40/80GB)：高端主力，支持INT8高画质\n"
-                + "• L4 (24GB)：稳定省算力，自动匹配NF4/可强切INT8\n"
-                + "• T4 (16GB)：入门备用，仅推荐NF4短片"
+                "• H100 (80GB) ⭐ 默认首推：INT8高画质+15秒极速\n"
+                + "• A100 (40/80GB) ⭐ 默认备选：INT8高画质主力卡\n"
+                + "• G4 (RTX PRO 6000 · 96GB)：顶配显存，15秒高清无压力\n"
+                + "• L4 (24GB)：缺卡自动兜底，已开磁盘卸载防爆内存\n"
+                + "• T4 (16GB)：入门备用，仅推荐NF4短片\n"
+                + "⚠️ 注意：请勿同时在电脑和手机两个标签页编辑同一个 Colab 笔记本，否则 Drive 会弹窗提示「自动保存失败」。"
         );
         tvGpuList.setTextColor(0xFFC9D1D9);
         tvGpuList.setTextSize(12);
@@ -591,24 +607,18 @@ public class MainActivity extends Activity {
         box.addView(tvModeLabel);
 
         final RadioGroup rgMode = new RadioGroup(this);
-        final RadioButton rb8 = new RadioButton(this);
-        rb8.setText("⚖️ 8步精致 Turbo（画质与速度兼顾）");
-        rb8.setTextColor(0xFFF0F6FC);
         final RadioButton rb4 = new RadioButton(this);
-        rb4.setText("⚡ 4步超快 Turbo（最快出片）");
+        rb4.setText("⚡ 4步 Turbo 极速（清晰推荐 · 已实测无雪花）");
         rb4.setTextColor(0xFFF0F6FC);
         final RadioButton rb50 = new RadioButton(this);
-        rb50.setText("🎬 原版无蒸馏（细节拉满，耗时较长）");
+        rb50.setText("🎬 原版无蒸馏精绘（20步 · 最高细节）");
         rb50.setTextColor(0xFFF0F6FC);
-        rgMode.addView(rb8);
         rgMode.addView(rb4);
         rgMode.addView(rb50);
-        if ("turbo_4step".equals(lastModelMode)) {
-            rb4.setChecked(true);
-        } else if ("standard_50step".equals(lastModelMode)) {
+        if ("standard_50step".equals(lastModelMode)) {
             rb50.setChecked(true);
         } else {
-            rb8.setChecked(true);
+            rb4.setChecked(true);
         }
         box.addView(rgMode);
 
@@ -617,10 +627,10 @@ public class MainActivity extends Activity {
                 .setView(scroll)
                 .setPositiveButton("立即热切换模型", (d, w) -> {
                     String nextPrec = rbInt8.isChecked() ? "int8_hq" : (rbNf4.isChecked() ? "nf4_fast" : "auto");
-                    String nextMode = rb4.isChecked() ? "turbo_4step" : (rb50.isChecked() ? "standard_50step" : "turbo_8step");
+                    String nextMode = rb50.isChecked() ? "standard_50step" : "turbo_4step";
                     switchServerModel(nextPrec, nextMode);
                 })
-                .setNeutralButton("去 Colab 换显卡", (d, w) -> openColabInBrowser())
+                .setNeutralButton("去 Colab 换 H100/A100", (d, w) -> openColabInBrowser())
                 .setNegativeButton("关闭", null)
                 .show();
     }
@@ -640,9 +650,9 @@ public class MainActivity extends Activity {
                 payload.put("mode", mode);
                 ApiClient.postJson(url, "/api/switch-model", pin, payload, 15000);
                 mainHandler.post(() -> {
-                    if ("turbo_4step".equals(mode)) selectedSteps = 4;
-                    else if ("standard_50step".equals(mode)) selectedSteps = 25;
-                    else selectedSteps = 8;
+                    if ("standard_50step".equals(mode)) selectedSteps = 20;
+                    else selectedSteps = 4;
+                    lastModelMode = mode;
                     updateOptionPillsUI();
                     checkHealthOnce(false);
                 });
@@ -744,12 +754,14 @@ public class MainActivity extends Activity {
                 String gpu = res.optString("gpu_name", "");
                 String prec = res.optString("model_precision", "nf4_fast");
                 String reqPrec = res.optString("requested_precision", "auto");
-                String mode = res.optString("model_mode", "turbo_8step");
+                String mode = res.optString("model_mode", "turbo_4step");
                 mainHandler.post(() -> {
                     lastGpuName = gpu.isEmpty() ? "未知显卡" : gpu;
                     lastModelPrecision = prec;
                     lastRequestedPrecision = reqPrec;
                     lastModelMode = mode;
+                    selectedSteps = "standard_50step".equals(mode) ? 20 : 4;
+                    updateOptionPillsUI();
                     cardQuickGuide.setVisibility(View.GONE);
                     if (!authOk) {
                         cardModelLoading.setVisibility(View.GONE);

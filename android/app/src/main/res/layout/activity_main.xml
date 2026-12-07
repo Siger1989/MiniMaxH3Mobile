@@ -548,24 +548,24 @@
                         android:id="@+id/pillStep4"
                         android:layout_width="0dp"
                         android:layout_height="36dp"
-                        android:layout_marginEnd="5dp"
+                        android:layout_marginEnd="6dp"
                         android:layout_weight="1"
-                        android:background="@drawable/bg_btn_secondary"
-                        android:text="⚡ 4步超快"
+                        android:background="@drawable/bg_pill_selected"
+                        android:text="⚡ 4步极速 (推荐)"
                         android:textAllCaps="false"
-                        android:textColor="#C9D1D9"
+                        android:textColor="#FFFFFF"
                         android:textSize="12sp" />
 
                     <Button
                         android:id="@+id/pillStep8"
                         android:layout_width="0dp"
                         android:layout_height="36dp"
-                        android:layout_marginEnd="5dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_pill_selected"
-                        android:text="⚖️ 8步精致"
+                        android:layout_weight="0"
+                        android:visibility="gone"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:text="8步"
                         android:textAllCaps="false"
-                        android:textColor="#FFFFFF"
+                        android:textColor="#C9D1D9"
                         android:textSize="12sp" />
 
                     <Button
@@ -574,7 +574,7 @@
                         android:layout_height="36dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_btn_secondary"
-                        android:text="🎬 25步原版"
+                        android:text="🎬 20步原版精绘"
                         android:textAllCaps="false"
                         android:textColor="#C9D1D9"
                         android:textSize="12sp" />
