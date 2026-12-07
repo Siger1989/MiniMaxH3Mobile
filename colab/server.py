@@ -51,19 +51,20 @@ DURATION_FRAMES = {
 }
 
 TURBO_LORA_MAP = {
-    "turbo_8step": (
-        "lightx2v/Minimax-h3-Turbo",
-        "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors",
-        8,
-        6.0,
-    ),
     "turbo_4step": (
         "lightx2v/Minimax-h3-Turbo",
         "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
         4,
         6.0,
     ),
-    "standard_50step": (None, None, 25, 12.0),
+    # Map legacy turbo_8step cleanly to verified crisp turbo_4step (prevents 8step snow artifact)
+    "turbo_8step": (
+        "lightx2v/Minimax-h3-Turbo",
+        "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
+        4,
+        6.0,
+    ),
+    "standard_50step": (None, None, 20, 12.0),
 }
 
 AVAILABLE_COLAB_GPUS = [
@@ -114,7 +115,9 @@ class State:
         self.load_progress = 2
         self.load_stage = "正在初始化服务..."
         self.model_message = "正在初始化推理引擎..."
-        self.model_mode = os.environ.get("H3_MODEL_MODE", "turbo_8step").strip() or "turbo_8step"
+        self.model_mode = os.environ.get("H3_MODEL_MODE", "turbo_4step").strip() or "turbo_4step"
+        if self.model_mode == "turbo_8step" or self.model_mode not in TURBO_LORA_MAP:
+            self.model_mode = "turbo_4step"
         self.requested_precision = os.environ.get("H3_MODEL_PRECISION", "auto").strip() or "auto"
         self.active_precision = "nf4_fast"
         self.lora_patched_tensors = 0
@@ -414,7 +417,7 @@ def _predownload_models_with_progress(precision: str, mode: str) -> None:
             local_dir=str(proc_dir),
         )
 
-        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(mode, TURBO_LORA_MAP["turbo_8step"])
+        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(mode, TURBO_LORA_MAP["turbo_4step"])
         if lora_repo and lora_file:
             lora_dir = MODELS_ROOT / "lightx2v" / "Minimax-h3-Turbo"
             lora_dir.mkdir(parents=True, exist_ok=True)
@@ -450,7 +453,7 @@ def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mo
         if requested_precision:
             STATE.requested_precision = requested_precision
         if requested_mode and requested_mode in TURBO_LORA_MAP:
-            STATE.model_mode = requested_mode
+            STATE.model_mode = "turbo_4step" if requested_mode == "turbo_8step" else requested_mode
         req_prec = STATE.requested_precision
         mode = STATE.model_mode
 
@@ -565,7 +568,7 @@ def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mo
         )
 
         patched_count = 0
-        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(mode, TURBO_LORA_MAP["turbo_8step"])
+        lora_repo, lora_file, _, _ = TURBO_LORA_MAP.get(mode, TURBO_LORA_MAP["turbo_4step"])
         if lora_repo and lora_file:
             STATE.set_load(95, "加载加速 LoRA", f"正在挂载 Turbo 加速模块 ({mode})...")
             lora_path = MODELS_ROOT / "lightx2v" / "Minimax-h3-Turbo" / lora_file
@@ -842,6 +845,8 @@ def switch_model(
     mode = req.mode.strip()
     if mode not in TURBO_LORA_MAP:
         raise HTTPException(status_code=400, detail="不支持的推理模式")
+    if mode == "turbo_8step":
+        mode = "turbo_4step"
     with STATE.lock:
         if STATE.active_task_id is not None:
             raise HTTPException(status_code=409, detail="当前有视频正在渲染，请等待完成后再切换模型")
