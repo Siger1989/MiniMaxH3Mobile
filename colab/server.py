@@ -446,6 +446,7 @@ def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mo
             return
         STATE.is_reloading = True
         STATE.model_status = "loading"
+        STATE.lora_patched_tensors = 0
         if requested_precision:
             STATE.requested_precision = requested_precision
         if requested_mode and requested_mode in TURBO_LORA_MAP:
@@ -497,29 +498,37 @@ def load_pipeline_worker(requested_precision: Optional[str] = None, requested_mo
             ModelConfig,
         )
 
-        # G4 (96GB) / H100 (80GB) / A100 (40-80GB) keep tensors on CPU/CUDA cleanly
-        if total_gb >= 88.0:
+        # Only keep all offloaded weights in CPU RAM on high-RAM runtimes; use disk offload on 53GB L4/T4
+        cpu_ram_needed = 96.0 if resolved_prec == "int8_hq" else 72.0
+        if ram_gb >= cpu_ram_needed:
             offload_dev = "cpu"
             offload_dtype = torch.bfloat16
-            vram_limit = max(20.0, total_gb - 6.0)
-        elif total_gb >= 36.0:
-            offload_dev = "cpu"
-            offload_dtype = torch.bfloat16
-            vram_limit = max(12.0, total_gb - 3.5)
-        elif ram_gb >= 48.0:
-            offload_dev = "cpu"
-            offload_dtype = torch.bfloat16
-            vram_limit = max(6.0, total_gb - 2.5)
-        else:
+            onload_dev = "cpu"
+            onload_dtype = torch.bfloat16
+        elif resolved_prec == "int8_hq" and ram_gb < 64.0:
             offload_dev = "disk"
             offload_dtype = "disk"
+            onload_dev = "disk"
+            onload_dtype = "disk"
+        else:
+            # Offload inactive models back to disk, keep only the active model on CPU/CUDA (~20GB peak RAM)
+            offload_dev = "disk"
+            offload_dtype = "disk"
+            onload_dev = "cpu"
+            onload_dtype = torch.bfloat16
+
+        if total_gb >= 88.0:
+            vram_limit = max(20.0, total_gb - 6.0)
+        elif total_gb >= 36.0:
+            vram_limit = max(12.0, total_gb - 3.5)
+        else:
             vram_limit = max(6.0, total_gb - 2.5)
 
         vram_config = {
             "offload_dtype": offload_dtype,
             "offload_device": offload_dev,
-            "onload_dtype": torch.bfloat16,
-            "onload_device": "cpu",
+            "onload_dtype": onload_dtype,
+            "onload_device": onload_dev,
             "preparing_dtype": torch.bfloat16,
             "preparing_device": "cuda",
             "computation_dtype": torch.bfloat16,
@@ -710,6 +719,7 @@ def generation_worker() -> None:
                     fps=24,
                     audio_sample_rate=32000,
                 )
+                gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
