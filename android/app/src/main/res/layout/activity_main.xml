@@ -48,18 +48,32 @@
         </LinearLayout>
 
         <Button
+            android:id="@+id/btnGpuModel"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_btn_secondary"
+            android:minWidth="0dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:text="🎛️ 模型"
+            android:textAllCaps="false"
+            android:textColor="#7EE787"
+            android:textSize="12sp" />
+
+        <Button
             android:id="@+id/btnOpenColab"
             android:layout_width="wrap_content"
             android:layout_height="38dp"
-            android:layout_marginEnd="8dp"
+            android:layout_marginEnd="6dp"
             android:background="@drawable/bg_btn_secondary"
             android:minWidth="0dp"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
-            android:text="⚡ 开Colab"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:text="⚡ Colab"
             android:textAllCaps="false"
             android:textColor="#93C5FD"
-            android:textSize="13sp" />
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnSettings"
@@ -67,9 +81,9 @@
             android:layout_height="38dp"
             android:background="@drawable/bg_btn_secondary"
             android:minWidth="0dp"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
-            android:text="⚙️ 设置"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:text="⚙️"
             android:textAllCaps="false"
             android:textColor="#E5E7EB"
             android:textSize="13sp" />
@@ -418,7 +432,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="视频时长"
+                    android:text="视频时长（支持最长 15 秒）"
                     android:textColor="#8B949E"
                     android:textSize="12sp" />
 
@@ -432,10 +446,10 @@
                         android:id="@+id/pillDurShort"
                         android:layout_width="0dp"
                         android:layout_height="36dp"
-                        android:layout_marginEnd="6dp"
+                        android:layout_marginEnd="5dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_btn_secondary"
-                        android:text="快闪 2秒"
+                        android:text="2秒"
                         android:textAllCaps="false"
                         android:textColor="#C9D1D9"
                         android:textSize="12sp" />
@@ -444,10 +458,10 @@
                         android:id="@+id/pillDurMedium"
                         android:layout_width="0dp"
                         android:layout_height="36dp"
-                        android:layout_marginEnd="6dp"
+                        android:layout_marginEnd="5dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_selected"
-                        android:text="标准 5秒"
+                        android:text="5秒"
                         android:textAllCaps="false"
                         android:textColor="#FFFFFF"
                         android:textSize="12sp" />
@@ -456,9 +470,21 @@
                         android:id="@+id/pillDurLong"
                         android:layout_width="0dp"
                         android:layout_height="36dp"
+                        android:layout_marginEnd="5dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_btn_secondary"
-                        android:text="加长 8秒"
+                        android:text="10秒"
+                        android:textAllCaps="false"
+                        android:textColor="#C9D1D9"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/pillDur15s"
+                        android:layout_width="0dp"
+                        android:layout_height="36dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:text="🔥 15秒"
                         android:textAllCaps="false"
                         android:textColor="#C9D1D9"
                         android:textSize="12sp" />
@@ -519,24 +545,36 @@
                     android:orientation="horizontal">
 
                     <Button
-                        android:id="@+id/pillStep6"
+                        android:id="@+id/pillStep4"
                         android:layout_width="0dp"
                         android:layout_height="36dp"
-                        android:layout_marginEnd="6dp"
+                        android:layout_marginEnd="5dp"
                         android:layout_weight="1"
-                        android:background="@drawable/bg_pill_selected"
-                        android:text="⚡ 极速 6步"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:text="⚡ 4步超快"
                         android:textAllCaps="false"
-                        android:textColor="#FFFFFF"
+                        android:textColor="#C9D1D9"
                         android:textSize="12sp" />
 
                     <Button
                         android:id="@+id/pillStep8"
                         android:layout_width="0dp"
                         android:layout_height="36dp"
+                        android:layout_marginEnd="5dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_pill_selected"
+                        android:text="⚖️ 8步精致"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/pillStep25"
+                        android:layout_width="0dp"
+                        android:layout_height="36dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_btn_secondary"
-                        android:text="🎬 精致 8步"
+                        android:text="🎬 25步原版"
                         android:textAllCaps="false"
                         android:textColor="#C9D1D9"
                         android:textSize="12sp" />

@@ -20,12 +20,16 @@ import android.os.Looper;
 import android.text.InputType;
 import android.util.Base64;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.MediaController;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.VideoView;
@@ -45,15 +49,17 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
 
     private static final String PREFS_NAME = "h3_mobile_prefs";
+    private static final String KEY_SCHEMA_VER = "prefs_schema_version";
+    private static final int PREFS_SCHEMA_VERSION = 4;
     private static final String KEY_SERVER_URL = "server_url";
     private static final String KEY_ACCESS_PIN = "access_pin";
     private static final String KEY_COLAB_URL = "colab_url";
     private static final String KEY_ACTIVE_TASK = "active_task_id";
     private static final String KEY_LOCAL_HISTORY = "local_history_json";
 
+    private static final String DEFAULT_SERVER_URL = "https://flexibility-nov-choice-contents.trycloudflare.com";
     private static final String DEFAULT_PIN = "h3-8888";
-    private static final String OLD_COLAB_URL = "https://colab.research.google.com/";
-    private static final String DEFAULT_COLAB_URL = "https://colab.research.google.com/github/Siger1989/MiniMaxH3Mobile/blob/main/colab/minimax_h3_colab_server.ipynb";
+    private static final String DEFAULT_COLAB_URL = "https://colab.research.google.com/drive/1xiyiyE5LpsIrRH9P8_1-a8htozTnPDGS";
 
     private static final int REQ_PICK_FIRST = 1001;
     private static final int REQ_PICK_LAST = 1002;
@@ -66,6 +72,7 @@ public class MainActivity extends Activity {
 
     // UI refs
     private TextView tvStatus;
+    private Button btnGpuModel;
     private Button btnOpenColab;
     private Button btnSettings;
     private LinearLayout bannerClipboard;
@@ -90,9 +97,9 @@ public class MainActivity extends Activity {
     private TextView tvLastLabel;
 
     private Button pillAspect169, pillAspect916, pillAspect11;
-    private Button pillDurShort, pillDurMedium, pillDurLong;
+    private Button pillDurShort, pillDurMedium, pillDurLong, pillDur15s;
     private Button pillQualFast, pillQualHd;
-    private Button pillStep6, pillStep8;
+    private Button pillStep4, pillStep8, pillStep25;
     private Button btnGenerate;
 
     private LinearLayout cardProgress;
@@ -111,8 +118,13 @@ public class MainActivity extends Activity {
     private String selectedAspect = "16:9";
     private String selectedDuration = "medium";
     private String selectedQuality = "fast";
-    private int selectedSteps = 6;
+    private int selectedSteps = 8;
     private long healthPollIntervalMs = 10000L;
+
+    private String lastGpuName = "未连接";
+    private String lastModelPrecision = "nf4_fast";
+    private String lastRequestedPrecision = "auto";
+    private String lastModelMode = "turbo_8step";
 
     private String firstFrameB64 = null;
     private String lastFrameB64 = null;
@@ -151,8 +163,13 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        if (OLD_COLAB_URL.equals(prefs.getString(KEY_COLAB_URL, ""))) {
-            prefs.edit().putString(KEY_COLAB_URL, DEFAULT_COLAB_URL).apply();
+        if (prefs.getInt(KEY_SCHEMA_VER, 0) < PREFS_SCHEMA_VERSION) {
+            prefs.edit()
+                    .putInt(KEY_SCHEMA_VER, PREFS_SCHEMA_VERSION)
+                    .putString(KEY_SERVER_URL, DEFAULT_SERVER_URL)
+                    .putString(KEY_ACCESS_PIN, DEFAULT_PIN)
+                    .putString(KEY_COLAB_URL, DEFAULT_COLAB_URL)
+                    .apply();
         }
         activeTaskId = prefs.getString(KEY_ACTIVE_TASK, null);
 
@@ -164,6 +181,7 @@ public class MainActivity extends Activity {
         handleIncomingIntent(getIntent());
         if (activeTaskId != null) {
             cardProgress.setVisibility(View.VISIBLE);
+            setKeepScreenAwake(true);
             mainHandler.post(taskPollLoop);
         }
     }
@@ -204,6 +222,7 @@ public class MainActivity extends Activity {
 
     private void bindViews() {
         tvStatus = findViewById(R.id.tvStatus);
+        btnGpuModel = findViewById(R.id.btnGpuModel);
         btnOpenColab = findViewById(R.id.btnOpenColab);
         btnSettings = findViewById(R.id.btnSettings);
         bannerClipboard = findViewById(R.id.bannerClipboard);
@@ -234,10 +253,12 @@ public class MainActivity extends Activity {
         pillDurShort = findViewById(R.id.pillDurShort);
         pillDurMedium = findViewById(R.id.pillDurMedium);
         pillDurLong = findViewById(R.id.pillDurLong);
+        pillDur15s = findViewById(R.id.pillDur15s);
         pillQualFast = findViewById(R.id.pillQualFast);
         pillQualHd = findViewById(R.id.pillQualHd);
-        pillStep6 = findViewById(R.id.pillStep6);
+        pillStep4 = findViewById(R.id.pillStep4);
         pillStep8 = findViewById(R.id.pillStep8);
+        pillStep25 = findViewById(R.id.pillStep25);
         btnGenerate = findViewById(R.id.btnGenerate);
 
         cardProgress = findViewById(R.id.cardProgress);
@@ -276,6 +297,7 @@ public class MainActivity extends Activity {
             toast("正在刷新连接状态...");
             checkHealthOnce(true);
         });
+        btnGpuModel.setOnClickListener(v -> showGpuModelDialog());
         btnOpenColab.setOnClickListener(v -> openColabInBrowser());
         btnHeroLaunchColab.setOnClickListener(v -> openColabInBrowser());
         btnHeroPasteLink.setOnClickListener(v -> pasteOrOpenConnectDialog());
@@ -325,12 +347,14 @@ public class MainActivity extends Activity {
         pillDurShort.setOnClickListener(v -> { selectedDuration = "short"; updateOptionPillsUI(); });
         pillDurMedium.setOnClickListener(v -> { selectedDuration = "medium"; updateOptionPillsUI(); });
         pillDurLong.setOnClickListener(v -> { selectedDuration = "long"; updateOptionPillsUI(); });
+        pillDur15s.setOnClickListener(v -> { selectedDuration = "max15s"; updateOptionPillsUI(); });
 
         pillQualFast.setOnClickListener(v -> { selectedQuality = "fast"; updateOptionPillsUI(); });
         pillQualHd.setOnClickListener(v -> { selectedQuality = "hd"; updateOptionPillsUI(); });
 
-        pillStep6.setOnClickListener(v -> { selectedSteps = 6; updateOptionPillsUI(); });
+        pillStep4.setOnClickListener(v -> { selectedSteps = 4; updateOptionPillsUI(); });
         pillStep8.setOnClickListener(v -> { selectedSteps = 8; updateOptionPillsUI(); });
+        pillStep25.setOnClickListener(v -> { selectedSteps = 25; updateOptionPillsUI(); });
 
         btnGenerate.setOnClickListener(v -> submitGenerationTask());
 
@@ -403,12 +427,14 @@ public class MainActivity extends Activity {
         stylePill(pillDurShort, "short".equals(selectedDuration));
         stylePill(pillDurMedium, "medium".equals(selectedDuration));
         stylePill(pillDurLong, "long".equals(selectedDuration));
+        stylePill(pillDur15s, "max15s".equals(selectedDuration));
 
         stylePill(pillQualFast, "fast".equals(selectedQuality));
         stylePill(pillQualHd, "hd".equals(selectedQuality));
 
-        stylePill(pillStep6, selectedSteps == 6);
+        stylePill(pillStep4, selectedSteps == 4);
         stylePill(pillStep8, selectedSteps == 8);
+        stylePill(pillStep25, selectedSteps == 25);
     }
 
     private void stylePill(Button btn, boolean selected) {
@@ -486,6 +512,144 @@ public class MainActivity extends Activity {
     private String getAccessPin() {
         String p = prefs.getString(KEY_ACCESS_PIN, DEFAULT_PIN).trim();
         return p.isEmpty() ? DEFAULT_PIN : p;
+    }
+
+    private void setKeepScreenAwake(boolean awake) {
+        if (awake) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
+    private void showGpuModelDialog() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (16 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad, pad, pad / 2);
+        scroll.addView(box);
+
+        TextView tvCurr = new TextView(this);
+        String precName = "int8_hq".equals(lastModelPrecision) ? "🔥 INT8 高画质" : "⚡ NF4 轻量版";
+        tvCurr.setText("当前云端显卡：" + lastGpuName + "\n当前模型：" + precName + " · " + lastModelMode);
+        tvCurr.setTextColor(0xFF7EE787);
+        tvCurr.setTextSize(13);
+        box.addView(tvCurr);
+
+        TextView tvGpuListTitle = new TextView(this);
+        tvGpuListTitle.setText("\n可用 Colab 显卡清单（需在 Colab 页面更改运行时类型）：");
+        tvGpuListTitle.setTextColor(0xFF93C5FD);
+        tvGpuListTitle.setTextSize(13);
+        box.addView(tvGpuListTitle);
+
+        TextView tvGpuList = new TextView(this);
+        tvGpuList.setText(
+                "• G4 (RTX PRO 6000 · 96GB)：满血推荐，INT8+15秒极速\n"
+                + "• H100 (80GB)：顶级极速，INT8+15秒流畅\n"
+                + "• A100 (40/80GB)：高端主力，支持INT8高画质\n"
+                + "• L4 (24GB)：稳定省算力，自动匹配NF4/可强切INT8\n"
+                + "• T4 (16GB)：入门备用，仅推荐NF4短片"
+        );
+        tvGpuList.setTextColor(0xFFC9D1D9);
+        tvGpuList.setTextSize(12);
+        tvGpuList.setPadding(0, 8, 0, 12);
+        box.addView(tvGpuList);
+
+        TextView tvPrecLabel = new TextView(this);
+        tvPrecLabel.setText("选择云端模型画质（可直接在 App 内热切换）：");
+        tvPrecLabel.setTextColor(0xFF93C5FD);
+        tvPrecLabel.setTextSize(13);
+        box.addView(tvPrecLabel);
+
+        final RadioGroup rgPrec = new RadioGroup(this);
+        final RadioButton rbAuto = new RadioButton(this);
+        rbAuto.setText("🤖 自动匹配（大显存用 INT8，L4/T4 用 NF4）");
+        rbAuto.setTextColor(0xFFF0F6FC);
+        final RadioButton rbInt8 = new RadioButton(this);
+        rbInt8.setText("🔥 INT8 高画质版 (~62GB · 细节与人声更好)");
+        rbInt8.setTextColor(0xFFF0F6FC);
+        final RadioButton rbNf4 = new RadioButton(this);
+        rbNf4.setText("⚡ NF4 轻量版 (~32GB · 省显存启动更快)");
+        rbNf4.setTextColor(0xFFF0F6FC);
+        rgPrec.addView(rbAuto);
+        rgPrec.addView(rbInt8);
+        rgPrec.addView(rbNf4);
+        if ("int8_hq".equals(lastRequestedPrecision)) {
+            rbInt8.setChecked(true);
+        } else if ("nf4_fast".equals(lastRequestedPrecision)) {
+            rbNf4.setChecked(true);
+        } else {
+            rbAuto.setChecked(true);
+        }
+        box.addView(rgPrec);
+
+        TextView tvModeLabel = new TextView(this);
+        tvModeLabel.setText("\n选择云端加速模式：");
+        tvModeLabel.setTextColor(0xFF93C5FD);
+        tvModeLabel.setTextSize(13);
+        box.addView(tvModeLabel);
+
+        final RadioGroup rgMode = new RadioGroup(this);
+        final RadioButton rb8 = new RadioButton(this);
+        rb8.setText("⚖️ 8步精致 Turbo（画质与速度兼顾）");
+        rb8.setTextColor(0xFFF0F6FC);
+        final RadioButton rb4 = new RadioButton(this);
+        rb4.setText("⚡ 4步超快 Turbo（最快出片）");
+        rb4.setTextColor(0xFFF0F6FC);
+        final RadioButton rb50 = new RadioButton(this);
+        rb50.setText("🎬 原版无蒸馏（细节拉满，耗时较长）");
+        rb50.setTextColor(0xFFF0F6FC);
+        rgMode.addView(rb8);
+        rgMode.addView(rb4);
+        rgMode.addView(rb50);
+        if ("turbo_4step".equals(lastModelMode)) {
+            rb4.setChecked(true);
+        } else if ("standard_50step".equals(lastModelMode)) {
+            rb50.setChecked(true);
+        } else {
+            rb8.setChecked(true);
+        }
+        box.addView(rgMode);
+
+        new AlertDialog.Builder(this)
+                .setTitle("云端显卡与模型切换")
+                .setView(scroll)
+                .setPositiveButton("立即热切换模型", (d, w) -> {
+                    String nextPrec = rbInt8.isChecked() ? "int8_hq" : (rbNf4.isChecked() ? "nf4_fast" : "auto");
+                    String nextMode = rb4.isChecked() ? "turbo_4step" : (rb50.isChecked() ? "standard_50step" : "turbo_8step");
+                    switchServerModel(nextPrec, nextMode);
+                })
+                .setNeutralButton("去 Colab 换显卡", (d, w) -> openColabInBrowser())
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void switchServerModel(String precision, String mode) {
+        final String url = getServerUrl();
+        final String pin = getAccessPin();
+        if (url.isEmpty()) {
+            toast("请先连接 Colab 服务");
+            return;
+        }
+        toast("正在通知云端切换模型，请看顶部进度条...");
+        executor.execute(() -> {
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("precision", precision);
+                payload.put("mode", mode);
+                ApiClient.postJson(url, "/api/switch-model", pin, payload, 15000);
+                mainHandler.post(() -> {
+                    if ("turbo_4step".equals(mode)) selectedSteps = 4;
+                    else if ("standard_50step".equals(mode)) selectedSteps = 25;
+                    else selectedSteps = 8;
+                    updateOptionPillsUI();
+                    checkHealthOnce(false);
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> toast("切换失败: " + e.getMessage()));
+            }
+        });
     }
 
     private void showSettingsDialog() {
@@ -578,7 +742,14 @@ public class MainActivity extends Activity {
                 int loadProgress = res.optInt("load_progress", 0);
                 String modelMsg = res.optString("model_message", "");
                 String gpu = res.optString("gpu_name", "");
+                String prec = res.optString("model_precision", "nf4_fast");
+                String reqPrec = res.optString("requested_precision", "auto");
+                String mode = res.optString("model_mode", "turbo_8step");
                 mainHandler.post(() -> {
+                    lastGpuName = gpu.isEmpty() ? "未知显卡" : gpu;
+                    lastModelPrecision = prec;
+                    lastRequestedPrecision = reqPrec;
+                    lastModelMode = mode;
                     cardQuickGuide.setVisibility(View.GONE);
                     if (!authOk) {
                         cardModelLoading.setVisibility(View.GONE);
@@ -588,7 +759,8 @@ public class MainActivity extends Activity {
                     } else if ("ready".equals(modelStatus)) {
                         cardModelLoading.setVisibility(View.GONE);
                         healthPollIntervalMs = 10000L;
-                        tvStatus.setText("🟢 在线就绪 · " + gpu + " · " + pingMs + "ms");
+                        String precTag = "int8_hq".equals(prec) ? "INT8高画质" : "NF4轻量";
+                        tvStatus.setText("🟢 " + lastGpuName + " · " + precTag + " · " + pingMs + "ms");
                         tvStatus.setTextColor(0xFF4ADE80);
                         fetchRemoteTasks();
                     } else if ("error".equals(modelStatus)) {
@@ -602,7 +774,7 @@ public class MainActivity extends Activity {
                         pbModelLoad.setProgress(loadProgress);
                         tvLoadPct.setText(loadProgress + "%");
                         tvLoadStage.setText("⏳ " + (modelMsg.isEmpty() ? "正在准备模型..." : modelMsg));
-                        tvStatus.setText("🟡 已连上 Colab · 加载模型 " + loadProgress + "% (" + pingMs + "ms)");
+                        tvStatus.setText("🟡 " + lastGpuName + " · 加载 " + loadProgress + "% (" + pingMs + "ms)");
                         tvStatus.setTextColor(0xFFFBBF24);
                     }
                     if (showToast) {
@@ -731,6 +903,7 @@ public class MainActivity extends Activity {
                     btnGenerate.setText("✨ 开始生成视频");
                     activeTaskId = tid;
                     prefs.edit().putString(KEY_ACTIVE_TASK, tid).apply();
+                    setKeepScreenAwake(true);
                     cardProgress.setVisibility(View.VISIBLE);
                     progressBar.setProgress(3);
                     tvProgressPct.setText("3%");
@@ -770,6 +943,7 @@ public class MainActivity extends Activity {
                         activeTaskId = null;
                         prefs.edit().remove(KEY_ACTIVE_TASK).apply();
                         mainHandler.removeCallbacks(taskPollLoop);
+                        setKeepScreenAwake(false);
                         cardProgress.setVisibility(View.GONE);
                         toast("🎉 视频生成完成！");
                         saveTaskToLocalHistory(task);
@@ -779,6 +953,7 @@ public class MainActivity extends Activity {
                         activeTaskId = null;
                         prefs.edit().remove(KEY_ACTIVE_TASK).apply();
                         mainHandler.removeCallbacks(taskPollLoop);
+                        setKeepScreenAwake(false);
                         cardProgress.setVisibility(View.GONE);
                         toast("生成失败: " + task.optString("error", "未知错误"));
                     }
